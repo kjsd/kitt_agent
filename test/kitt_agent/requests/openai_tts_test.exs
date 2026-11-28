@@ -87,9 +87,8 @@ defmodule KittAgent.Requests.OpenAITTSTest do
                :incomplete
 
       # Second sentence started -> first sentence chunk is guaranteed complete!
-      assert OpenAITTS.extract_ready_tts_chunks(
-               ~s({"mood":"happy","message":"マイケル、了解です！？ ただ)
-             ) == {:ok, "happy", ["マイケル、了解です！？"]}
+      assert OpenAITTS.extract_ready_tts_chunks(~s({"mood":"happy","message":"マイケル、了解です！？ ただ)) ==
+               {:ok, "happy", ["マイケル、了解です！？"]}
 
       # Closing quote of "message" arrived while "action"/"parameter" are still streaming -> all chunks ready!
       assert OpenAITTS.extract_ready_tts_chunks(
@@ -200,7 +199,11 @@ defmodule KittAgent.Requests.OpenAITTSTest do
     end
 
     test "continues synthesizing remaining chunks when a single middle chunk fails" do
-      kitt = %Kitt{id: "test-kitt-partial-#{System.unique_integer([:positive])}", lang: "Japanese"}
+      kitt = %Kitt{
+        id: "test-kitt-partial-#{System.unique_integer([:positive])}",
+        lang: "Japanese"
+      }
+
       mood = "happy"
       chunks = ["1文目です。", "失敗する2文目！", "3文目です！"]
       wav = build_test_wav(24_000, 0.4)
@@ -311,7 +314,9 @@ defmodule KittAgent.Requests.OpenAITTSTest do
       on_exit(fn -> File.rm_rf(Path.dirname(ref_path)) end)
 
       {voice_id, ^ref_path} = OpenAITTS.resolve_speaker(kitt)
-      {:ok, agent} = Agent.start_link(fn -> %{enrolled: MapSet.new(), uploads: 0, speeches: 0} end)
+
+      {:ok, agent} =
+        Agent.start_link(fn -> %{enrolled: MapSet.new(), uploads: 0, speeches: 0} end)
 
       plug = fn conn ->
         {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
@@ -405,12 +410,14 @@ defmodule KittAgent.Requests.OpenAITTSTest do
 
       payload = Prompts.make(kitt, ev)
       system_msg = hd(payload.messages).content
-      schema_msg_desc = payload.response_format.json_schema.schema.properties[:message].description
+      tail_msg = List.last(payload.messages).content
 
+      refute Map.has_key?(payload, :response_format)
       refute system_msg =~ "ひがししらかわむら"
       refute system_msg =~ "Pronunciation Rules for Japanese TTS"
-      refute schema_msg_desc =~ "ひがししらかわむら"
+      refute tail_msg =~ "ひがししらかわむら"
       assert system_msg =~ "Mood-Only Emotional Control"
+      assert system_msg =~ "---META---"
     end
   end
 

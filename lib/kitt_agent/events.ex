@@ -47,10 +47,11 @@ defmodule KittAgent.Events do
     last_fn: fn query, args ->
       query
       |> add_if(args[:order_by], &(&2 |> order_by(^&1)))
-      |> preload([event: :kitt])
+      |> preload(event: :kitt)
     end
 
   @recent 20
+  @anchor_bucket 12
 
   def make_user_talk_event(text) do
     %Event{
@@ -130,6 +131,7 @@ defmodule KittAgent.Events do
     Phoenix.PubSub.broadcast(KittAgent.PubSub, @topic, {[:event, :created], x})
     x
   end
+
   def broadcast_change(result), do: result
 
   def delete(%Event{kitt: %Kitt{} = kitt, content: %Content{audio_path: path}} = ev) do
@@ -143,6 +145,7 @@ defmodule KittAgent.Events do
     Kitts.resource(kitt, Path.basename(path))
     |> File.rm()
   end
+
   defp delete_audio(_, _), do: :ok
 
   def delete_events([_ | _] = ids) do
@@ -152,13 +155,62 @@ defmodule KittAgent.Events do
     |> Repo.all()
     |> Enum.map(&delete/1)
   end
+
   def delete_events(_), do: {0, nil}
 
   def recents(%Kitt{} = kitt) do
-    list_events(0..@recent, %{kitt: kitt}, desc: :inserted_at, desc: :id)
+    list_events(0..@recent, %{kitt: kitt}, %{order_by: [desc: :inserted_at, desc: :id]})
     |> elem(0)
     |> Enum.reverse()
   end
+
+  @doc """
+  Returns recent conversation events anchored to a deterministic `div(event.id, bucket_size)`
+  boundary so the prompt prefix stays byte-identical across consecutive turns (maximizing
+  OpenRouter / Gemini / Anthropic / OpenAI KV prompt cache hits).
+  """
+  def anchored_recents(kitt, base_limit \\ @recent, bucket_size \\ @anchor_bucket)
+
+  def anchored_recents(%Kitt{id: id}, base_limit, bucket_size)
+      when is_integer(base_limit) and base_limit > 0 and is_integer(bucket_size) and
+             bucket_size > 0 do
+    if is_nil(id) do
+      []
+    else
+      events =
+        Event
+        |> where([e], e.kitt_id == ^id)
+        |> order_by([e], desc: e.inserted_at, desc: e.id)
+        |> limit(^(base_limit + bucket_size))
+        |> preload([:kitt, :content])
+        |> Repo.all()
+        |> Enum.reverse()
+
+      total = length(events)
+
+      if total <= base_limit do
+        events
+      else
+        candidate_idx = max(0, total - base_limit)
+        candidate = Enum.at(events, candidate_idx)
+
+        anchor_idx =
+          if is_integer(candidate && candidate.id) do
+            target_bucket = div(candidate.id, bucket_size)
+
+            Enum.find_index(events, fn ev ->
+              is_integer(ev.id) and div(ev.id, bucket_size) == target_bucket
+            end) || candidate_idx
+          else
+            candidate_idx
+          end
+
+        Enum.slice(events, anchor_idx..-1//1)
+      end
+    end
+  end
+
+  def anchored_recents(_, _, _), do: []
 
   def list_since(%Kitt{} = kitt, %NaiveDateTime{} = timestamp) do
     list_events(nil, %{kitt: kitt, newer: timestamp}, asc: :inserted_at)
@@ -172,8 +224,10 @@ defmodule KittAgent.Events do
 
   def with_timestamp(%Content{inserted_at: ts} = content),
     do: Map.put(content, :timestamp, to_datetime(ts))
+
   def with_timestamp(%Event{inserted_at: ts} = event),
     do: Map.put(event, :timestamp, to_datetime(ts))
+
   def with_timestamp(x) when is_list(x), do: x |> Enum.map(&with_timestamp/1)
 
   def with_timestamp({list, opt}, %Kitt{} = kitt) when is_list(list) do
@@ -181,23 +235,28 @@ defmodule KittAgent.Events do
     |> with_timestamp(kitt)
     |> then(&{&1, opt})
   end
+
   def with_timestamp({list, opt}, _) when is_list(list) do
     list
     |> with_timestamp()
     |> then(&{&1, opt})
   end
+
   def with_timestamp(x, %Kitt{} = kitt) when is_list(x),
     do: x |> Enum.map(&with_timestamp(&1, kitt))
+
   def with_timestamp(%Content{inserted_at: ts} = content, %Kitt{timezone: tz}) do
     ts
     |> to_datetime(tz)
     |> then(&Map.put(content, :timestamp, &1))
   end
+
   def with_timestamp(%Event{inserted_at: ts} = event, %Kitt{timezone: tz}) do
     ts
     |> to_datetime(tz)
     |> then(&Map.put(event, :timestamp, &1))
   end
+
   def with_timestamp(content, %Kitt{timezone: tz}) do
     to_datetime(nil, tz)
     |> then(&Map.put(content, :timestamp, &1))
@@ -222,5 +281,6 @@ defmodule KittAgent.Events do
     |> DateTime.from_naive!("Etc/UTC")
     |> DateTime.shift_zone!(tz)
   end
+
   defp to_datetime(_, tz), do: DateTime.now!(tz)
 end

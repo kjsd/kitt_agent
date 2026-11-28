@@ -590,7 +590,8 @@ defmodule KittAgent.Requests.OpenAITTS do
               {:ok, retry_wav}
             else
               {:ok, %{status: status, body: err_body}} ->
-                {:error, "Retry after voice enrollment returned HTTP #{status}: #{inspect(err_body)}"}
+                {:error,
+                 "Retry after voice enrollment returned HTTP #{status}: #{inspect(err_body)}"}
 
               {:error, reason} ->
                 {:error, reason}
@@ -629,11 +630,26 @@ defmodule KittAgent.Requests.OpenAITTS do
 
   defp post_speech_json(url, payload, req_opts) do
     headers = [{"content-type", "application/json"}]
+    lan_opts = lan_req_opts(url, req_opts)
 
     Req.post(
       url,
-      Keyword.merge([json: payload, headers: headers, receive_timeout: 45_000], req_opts)
+      Keyword.merge(
+        [json: payload, headers: headers, receive_timeout: 45_000] ++ lan_opts,
+        req_opts
+      )
     )
+  end
+
+  defp lan_req_opts(url, req_opts) do
+    if Keyword.has_key?(req_opts, :plug) or Keyword.has_key?(req_opts, :connect_options) do
+      []
+    else
+      case KittAgent.ContextCache.lan_connect_options(url) do
+        [] -> []
+        conn_opts -> [connect_options: conn_opts]
+      end
+    end
   end
 
   defp voice_not_found?(%{"error" => %{"code" => "voice_not_found"}}), do: true
@@ -657,7 +673,11 @@ defmodule KittAgent.Requests.OpenAITTS do
 
         case Req.post(
                voices_url,
-               Keyword.merge([form_multipart: multipart, receive_timeout: 30_000], req_opts)
+               Keyword.merge(
+                 [form_multipart: multipart, receive_timeout: 30_000] ++
+                   lan_req_opts(voices_url, req_opts),
+                 req_opts
+               )
              ) do
           {:ok, %{status: status}} when status in [200, 201, 409] ->
             Logger.info("TTS: Enrolled Kitt reference voice '#{voice}' at #{voices_url}")
@@ -755,13 +775,17 @@ defmodule KittAgent.Requests.OpenAITTS do
   """
   def check_connection(url) do
     clean_url = String.trim_trailing(url || "", "/")
+    models_url = "#{clean_url}/models"
+    lan_opts = KittAgent.ContextCache.lan_connect_options(models_url)
 
-    case Req.get("#{clean_url}/models", receive_timeout: 5_000) do
+    case Req.get(models_url, connect_options: lan_opts, receive_timeout: 5_000) do
       {:ok, %{status: 200}} ->
         {:ok, "Connection successful (OpenAI API models endpoint verified)"}
 
       {:ok, %{status: status}} ->
-        case Req.get("#{clean_url}/health", receive_timeout: 5_000) do
+        health_url = "#{clean_url}/health"
+
+        case Req.get(health_url, connect_options: lan_opts, receive_timeout: 5_000) do
           {:ok, %{status: 200}} -> {:ok, "Connection successful"}
           _ -> {:error, "Connection failed. Status: #{status}"}
         end

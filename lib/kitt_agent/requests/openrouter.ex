@@ -1,7 +1,7 @@
 defmodule KittAgent.Requests.OpenRouter do
   alias KittAgent.Datasets.{Kitt, Content}
   alias KittAgent.{Events, Summarizer, TTS, SystemActions, StageLogger}
-  alias KittAgent.Requests.{Prompts, OpenAITTS}
+  alias KittAgent.Requests.{DialogueProtocol, Prompts, OpenAITTS}
 
   require Content
   require Logger
@@ -46,33 +46,33 @@ defmodule KittAgent.Requests.OpenRouter do
     SystemActions.set_thinking(kitt.id, true)
     StageLogger.llm_started(user_text)
 
-    payload =
+    base_payload =
       kitt
       |> Prompts.make(last_ev)
       |> Map.put(:stream, true)
 
+    payload = maybe_strip_unsupported_reasoning(base_payload)
+
     initial_stream_state = %{
       raw_chunks: [],
       sse_buffer: "",
-      content_acc: "",
+      protocol: DialogueProtocol.new(),
       prefetched_count: 0
     }
 
-    into_fun = fn {:data, chunk}, {req, resp} ->
-      state = Map.get(resp.private, :openrouter_stream, initial_stream_state)
-      new_state = consume_stream_chunk(state, chunk, kitt, tts_enabled?)
-      {:cont, {req, Req.Response.put_private(resp, :openrouter_stream, new_state)}}
-    end
+    headers = [
+      {"Authorization", "Bearer #{api_key}"},
+      {"HTTP-Referer", "https://www.kandj.org"},
+      {"X-Title", "KJSD"}
+    ]
 
-    case Req.post(api_url,
-           json: payload,
-           into: into_fun,
-           receive_timeout: @receive_timeout,
-           headers: [
-             {"Authorization", "Bearer #{api_key}"},
-             {"HTTP-Referer", "https://www.kandj.org"},
-             {"X-Title", "KJSD"}
-           ]
+    case post_openrouter_stream(
+           api_url,
+           payload,
+           headers,
+           initial_stream_state,
+           kitt,
+           tts_enabled?
          ) do
       {:ok, %{status: 200} = resp} ->
         with {:ok, res} <- extract_final_response(resp, initial_stream_state, kitt, tts_enabled?) do
@@ -124,6 +124,71 @@ defmodule KittAgent.Requests.OpenRouter do
     end
   end
 
+  defp post_openrouter_stream(api_url, payload, headers, initial_stream_state, kitt, tts_enabled?) do
+    into_fun = fn {:data, chunk}, {req, resp} ->
+      if resp.status == 200 do
+        state = Map.get(resp.private, :openrouter_stream, initial_stream_state)
+        new_state = consume_stream_chunk(state, chunk, kitt, tts_enabled?)
+        {:cont, {req, Req.Response.put_private(resp, :openrouter_stream, new_state)}}
+      else
+        state = Map.get(resp.private, :openrouter_stream, initial_stream_state)
+
+        {:cont,
+         {req,
+          Req.Response.put_private(resp, :openrouter_stream, %{
+            state
+            | raw_chunks: [chunk | state.raw_chunks]
+          })}}
+      end
+    end
+
+    case Req.post(api_url,
+           json: payload,
+           into: into_fun,
+           receive_timeout: @receive_timeout,
+           headers: headers
+         ) do
+      {:ok, %{status: status}} when status in [400, 422] and is_map_key(payload, :reasoning) ->
+        model = payload[:model]
+
+        Logger.warning(
+          "⚠️ OpenRouter model #{inspect(model)} rejected `reasoning` parameter; memoizing & retrying without it."
+        )
+
+        mark_reasoning_unsupported(model)
+        retry_payload = Map.delete(payload, :reasoning)
+
+        post_openrouter_stream(
+          api_url,
+          retry_payload,
+          headers,
+          initial_stream_state,
+          kitt,
+          tts_enabled?
+        )
+
+      other ->
+        other
+    end
+  end
+
+  defp maybe_strip_unsupported_reasoning(%{model: model, reasoning: _} = payload)
+       when is_binary(model) do
+    if :persistent_term.get({__MODULE__, :no_reasoning, model}, false) do
+      Map.delete(payload, :reasoning)
+    else
+      payload
+    end
+  end
+
+  defp maybe_strip_unsupported_reasoning(payload), do: payload
+
+  defp mark_reasoning_unsupported(model) when is_binary(model) do
+    :persistent_term.put({__MODULE__, :no_reasoning, model}, true)
+  end
+
+  defp mark_reasoning_unsupported(_), do: :ok
+
   defp consume_stream_chunk(state, chunk, %Kitt{} = kitt, tts_enabled?) when is_binary(chunk) do
     combined = state.sse_buffer <> chunk
     lines = String.split(combined, "\n")
@@ -149,8 +214,9 @@ defmodule KittAgent.Requests.OpenRouter do
       case Jason.decode(trimmed) do
         {:ok, %{"choices" => [%{"delta" => %{"content" => delta}} | _]}}
         when is_binary(delta) and delta != "" ->
-          new_content_acc = state.content_acc <> delta
-          maybe_trigger_tts_prefetch(%{state | content_acc: new_content_acc}, kitt, tts_enabled?)
+          {next_protocol, mood, ready_chunks} = DialogueProtocol.feed_chunk(state.protocol, delta)
+          next_state = %{state | protocol: next_protocol}
+          maybe_trigger_tts_prefetch(next_state, kitt, mood, ready_chunks, tts_enabled?)
 
         _ ->
           state
@@ -160,18 +226,14 @@ defmodule KittAgent.Requests.OpenRouter do
 
   defp process_sse_line(_line, state, _kitt, _tts_enabled?), do: state
 
-  defp maybe_trigger_tts_prefetch(state, %Kitt{} = kitt, true) do
-    case OpenAITTS.extract_ready_tts_chunks(state.content_acc) do
-      {:ok, mood, ready_chunks} when length(ready_chunks) > state.prefetched_count ->
-        OpenAITTS.prefetch_chunks_async(kitt, mood, ready_chunks)
-        %{state | prefetched_count: length(ready_chunks)}
-
-      _ ->
-        state
-    end
+  defp maybe_trigger_tts_prefetch(state, %Kitt{} = kitt, mood, ready_chunks, true)
+       when is_binary(mood) and is_list(ready_chunks) and
+              length(ready_chunks) > state.prefetched_count do
+    OpenAITTS.prefetch_chunks_async(kitt, mood, ready_chunks)
+    %{state | prefetched_count: length(ready_chunks)}
   end
 
-  defp maybe_trigger_tts_prefetch(state, _kitt, _tts_enabled?), do: state
+  defp maybe_trigger_tts_prefetch(state, _kitt, _mood, _ready_chunks, _tts_enabled?), do: state
 
   defp extract_final_response(resp, initial_stream_state, %Kitt{} = kitt, tts_enabled?) do
     state =
@@ -179,27 +241,34 @@ defmodule KittAgent.Requests.OpenRouter do
       |> Map.get(:openrouter_stream, initial_stream_state)
       |> then(fn s ->
         if s.sse_buffer != "" do
-          process_sse_line(String.trim_trailing(s.sse_buffer, "\r"), %{s | sse_buffer: ""}, kitt, tts_enabled?)
+          process_sse_line(
+            String.trim_trailing(s.sse_buffer, "\r"),
+            %{s | sse_buffer: ""},
+            kitt,
+            tts_enabled?
+          )
         else
           s
         end
       end)
 
     cond do
-      state.content_acc != "" ->
-        Jason.decode(state.content_acc)
+      state.protocol.raw_acc != "" ->
+        DialogueProtocol.finalize(state.protocol)
 
       is_map(resp.body) and is_list(resp.body["choices"]) ->
-        with [choice | _] <- resp.body["choices"] do
-          Jason.decode(choice["message"]["content"])
+        with [choice | _] <- resp.body["choices"],
+             content when is_binary(content) <- get_in(choice, ["message", "content"]) do
+          DialogueProtocol.decode_string(content)
         end
 
       true ->
         raw_body = state.raw_chunks |> Enum.reverse() |> IO.iodata_to_binary()
 
         with {:ok, decoded} <- Jason.decode(raw_body),
-             [choice | _] <- decoded["choices"] do
-          Jason.decode(choice["message"]["content"])
+             [choice | _] <- decoded["choices"],
+             content when is_binary(content) <- get_in(choice, ["message", "content"]) do
+          DialogueProtocol.decode_string(content)
         end
     end
   end

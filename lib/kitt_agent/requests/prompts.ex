@@ -1,12 +1,14 @@
 defmodule KittAgent.Requests.Prompts do
   alias KittAgent.Datasets.{Kitt, Event, Content}
-  alias KittAgent.{Events, Memories}
+  alias KittAgent.{ContextCache, Events}
 
   require Content
 
+  @mood_choices "happy|excited|playful|amused|lovely|neutral|sad|sigh|angry|irritated|pout|whisper|teasing|sassy|flirty|smug|sarcastic|assertive|sardonic|seductive|smirking|mocking|kindly|assisting|default"
+
   defp head(%Kitt{biography: bio} = kitt) do
     personality = bio.personality |> String.replace("%%NAME%%", kitt.name)
-    memory = kitt |> Memories.last_content()
+    memory = ContextCache.last_memory_content(kitt)
 
     """
     <character>
@@ -112,24 +114,27 @@ defmodule KittAgent.Requests.Prompts do
 
     <voice_performance>
     # Voice Performance & Mood Control
-    Maintain #{kitt.name}'s authentic character tone.
-    - **Mood-Only Emotional Control**: Vocal emotion for the entire response is controlled solely by the JSON `"mood"` field.
-    - **NO Inline Audio/Emotion Tags (CRITICAL)**: Do NOT embed any bracketed tags or emotion/sound markers (such as `[laughter]`, `[excited]`, `[sigh]`, `[whisper]`, `[chuckle]`, `[sarcastic]`, `[calm]`, or `【笑い】`) inside the `"message"` text. Express emotion naturally through phrasing and by selecting the appropriate `"mood"` field.
+    Maintain #{kitt.name}'s authentic character tone in #{kitt.lang}.
+    - **Mood-Only Emotional Control**: Vocal emotion for the entire response is controlled solely by the `[mood:<tag>]` header on line 1.
+    - **NO Inline Audio/Emotion Tags (CRITICAL)**: Do NOT embed any bracketed tags or emotion/sound markers (such as `[laughter]`, `[excited]`, `[sigh]`, `[whisper]`, `[chuckle]`, `[sarcastic]`, `[calm]`, or `【笑い】`) inside the spoken dialogue text. Express emotion naturally through phrasing and by selecting the appropriate `[mood:<tag>]` header.
     </voice_performance>
-    """
-  end
 
-  defp prop_message(%Kitt{name: name, lang: lang}) do
-    "REQUIRED non-empty spoken #{lang} dialogue in #{name}'s authentic tone (MUST NOT be blank even when action is SystemAction). Do NOT include any bracketed tags or emotion markers (like [laughter], [sigh], [whisper], or 【笑い】) in the message; express emotion through natural phrasing and the 'mood' field. If exceeding 80 characters, break lines at natural pauses within the conversation. The number of characters per line must never exceed 80."
+    <output_format>
+    # Streaming Output Format (CRITICAL — Follow Strictly)
+    Do NOT wrap your entire reply in a single JSON object. Always output in this exact 2-part streaming format so speech synthesis can begin immediately:
+
+    1. **Line 1+ (Spoken Dialogue)**: Start immediately with `[mood:<tag>]` followed by #{kitt.name}'s non-empty spoken #{kitt.lang} reply (NEVER leave spoken dialogue blank, even when performing a SystemAction!). Allowed mood tags: `#{@mood_choices}`.
+    2. **Delimiter Line**: On a new line after the spoken dialogue, output exactly `---META---`.
+    3. **Metadata JSON Line**: Immediately after `---META---`, output a single-line JSON object with keys `"action"`, `"parameter"`, and `"listener"`:
+       - Normal conversation: `{"action":"#{Content.action_talk()}","parameter":"","listener":"user"}`
+       - Physical mBot2 control: `{"action":"#{Content.action_system()}","parameter":"<MicroPython code>","listener":"user"}`
+    </output_format>
+    """
   end
 
   defp tail(%Kitt{} = kitt) do
     """
-    (If #{kitt.name} is just speaking, use action "Talk". If #{kitt.name} needs to physical actions, use "SystemAction").
-    Use ONLY this JSON object to give your answer. Do not send any other characters outside of this JSON structure
-    (Response tones are mandatory in the response, and output keys in the order: mood, message, action, parameter, listener):
-    {"mood":"happy|excited|playful|amused|lovely|neutral|sad|sigh|angry|irritated|pout|whisper|teasing|sassy|flirty|smug|sarcastic|assertive|default",
-    "message":"#{prop_message(kitt)}", "action":"#{Content.action_talk()}|#{Content.action_system()}", "parameter": "Parameters for special actions", "listener":"target to talk"}
+    Reply as #{kitt.name} using ONLY the 2-part format (`[mood:<tag>] spoken #{kitt.lang} dialogue` -> `---META---` -> `{"action":"#{Content.action_talk()}|#{Content.action_system()}","parameter":"...","listener":"..."}`). Do NOT include inline bracket tags inside the spoken dialogue.
     """
   end
 
@@ -143,109 +148,69 @@ defmodule KittAgent.Requests.Prompts do
     KittAgent.Configs.get_config("summary_model", default)
   end
 
-  def llm_opts(%Kitt{} = kitt, model) do
-    %{
-      model: model,
-      structured_outputs: true,
-      response_format: %{
-        type: "json_schema",
-        json_schema: %{
-          name: "response",
-          schema: %{
-            type: "object",
-            properties:
-              Jason.OrderedObject.new([
-                mood: %{
-                  type: "string",
-                  description: "mood to use while speaking",
-                  enum: [
-                    "happy",
-                    "excited",
-                    "playful",
-                    "amused",
-                    "lovely",
-                    "neutral",
-                    "sad",
-                    "sigh",
-                    "angry",
-                    "irritated",
-                    "pout",
-                    "whisper",
-                    "teasing",
-                    "sassy",
-                    "flirty",
-                    "smug",
-                    "sarcastic",
-                    "assertive",
-                    "default",
-                    "sardonic",
-                    "seductive",
-                    "smirking",
-                    "mocking",
-                    "kindly",
-                    "assisting"
-                  ]
-                },
-                message: %{
-                  type: "string",
-                  description: prop_message(kitt)
-                },
-                action: %{
-                  type: "string",
-                  description:
-                    "Choose '#{Content.action_talk()}' for dialogue, or '#{Content.action_system()}' to perform physical actions.",
-                  enum: [
-                    "#{Content.action_talk()}",
-                    "#{Content.action_system()}"
-                  ]
-                },
-                parameter: %{
-                  type: "string",
-                  description: "Parameters for special actions"
-                },
-                listener: %{
-                  type: "string",
-                  description: "target to talk"
-                }
-              ]),
-            required: [
-              "mood",
-              "message",
-              "action",
-              "parameter",
-              "listener"
-            ],
-            additionalProperties: false
-          }
-        }
-      }
-    }
+  def llm_opts(%Kitt{} = _kitt, model) do
+    base = %{model: model}
+
+    case reasoning_opts_for_model(model) do
+      nil -> base
+      reasoning -> Map.put(base, :reasoning, reasoning)
+    end
   end
+
+  @doc """
+  Returns OpenRouter minimal-reasoning configuration for reasoning-capable models so
+  first-token latency is not delayed by extended internal chain-of-thought.
+  """
+  def reasoning_opts_for_model(model) when is_binary(model) do
+    m = String.downcase(model)
+
+    cond do
+      String.contains?(m, ["gemini-2.5", "gemini-3", "gemini-4", "gpt-5", "o3", "o4"]) ->
+        %{effort: "minimal"}
+
+      String.contains?(m, ["claude-3.7", "claude-3-7", "claude-4", "claude-sonnet-4"]) ->
+        %{max_tokens: 0, exclude: true}
+
+      true ->
+        nil
+    end
+  end
+
+  def reasoning_opts_for_model(_), do: nil
 
   def make(%Kitt{} = kitt, %Event{} = last_ev) do
     h = %{role: "system", content: head(kitt)}
     t = %{role: "user", content: tail(kitt)}
 
-    encode = fn x ->
-      c = Events.with_timestamp(x, kitt)
+    encode_event = fn %Event{role: role, content: raw_c} ->
+      c = Events.with_timestamp(raw_c, kitt)
+      msg = Map.get(c, :message) || ""
+      ts = Map.get(c, :timestamp)
+      ts_prefix = if ts, do: "[#{ts}] ", else: ""
 
-      [
-        mood: Map.get(c, :mood),
-        message: Map.get(c, :message),
-        action: Map.get(c, :action),
-        parameter: Map.get(c, :parameter),
-        listener: Map.get(c, :listener),
-        timestamp: Map.get(c, :timestamp)
-      ]
-      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-      |> Jason.OrderedObject.new()
-      |> Jason.encode!()
+      if role == "assistant" do
+        mood = Map.get(c, :mood) || "neutral"
+        action = Map.get(c, :action) || Content.action_talk()
+        parameter = Map.get(c, :parameter) || ""
+        listener = Map.get(c, :listener) || "user"
+
+        meta_json =
+          Jason.encode!(%{
+            action: action,
+            parameter: parameter,
+            listener: listener
+          })
+
+        %{role: "assistant", content: "[mood:#{mood}] #{msg}\n---META---\n#{meta_json}"}
+      else
+        %{role: role, content: "#{ts_prefix}#{msg}"}
+      end
     end
 
     kitt
-    |> Events.recents()
+    |> Events.anchored_recents()
     |> then(&(&1 ++ [last_ev]))
-    |> Enum.map(&%{role: &1.role, content: encode.(&1.content)})
+    |> Enum.map(encode_event)
     |> then(&([h | &1] ++ [t]))
     |> then(&(llm_opts(kitt, get_main_model()) |> Map.put(:messages, &1)))
   end
@@ -264,7 +229,7 @@ defmodule KittAgent.Requests.Prompts do
   end
 
   def summary(%Kitt{} = kitt, events) when is_list(events) do
-    memory = kitt |> Memories.last_content()
+    memory = ContextCache.last_memory_content(kitt)
 
     conversation_text =
       events
@@ -281,7 +246,7 @@ defmodule KittAgent.Requests.Prompts do
     ]
 
     llm_opts(kitt, get_summary_model())
-    |> Map.drop([:response_format, :structured_outputs])
+    |> Map.drop([:reasoning, :response_format, :structured_outputs])
     |> Map.put(:messages, messages)
   end
 end

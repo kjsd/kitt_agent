@@ -28,7 +28,7 @@ defmodule KittAgentWeb.KittController do
   end
 
   def talk(conn, %{"id" => id, "text" => user_text}) do
-    with %Kitt{} = kitt <- Kitts.get_kitt(id),
+    with %Kitt{} = kitt <- Kitts.get_cached_kitt(id),
          {:ok, res} <- kitt |> KittAgent.talk(user_text) do
       conn
       |> json(res)
@@ -36,7 +36,7 @@ defmodule KittAgentWeb.KittController do
   end
 
   def talk_audio(conn, %{"id" => id} = params) do
-    case Kitts.get_kitt(id) do
+    case Kitts.get_cached_kitt(id) do
       nil ->
         conn
         |> put_status(:not_found)
@@ -61,7 +61,10 @@ defmodule KittAgentWeb.KittController do
         if is_nil(audio_source) do
           conn
           |> put_status(:bad_request)
-          |> json(%{error: "Missing or invalid audio parameter (expected 'audio' file upload or 'audio_base64')"})
+          |> json(%{
+            error:
+              "Missing or invalid audio parameter (expected 'audio' file upload or 'audio_base64')"
+          })
         else
           KittAgent.SystemActions.set_thinking(kitt.id, true)
 
@@ -69,6 +72,7 @@ defmodule KittAgentWeb.KittController do
             {:ok, ""} ->
               KittAgent.SystemActions.set_thinking(kitt.id, false)
               Logger.debug("talk_audio: No speech detected in audio")
+
               conn
               |> json(%{status: "ignored", text: "", message: "No speech detected"})
 
@@ -92,6 +96,7 @@ defmodule KittAgentWeb.KittController do
                 {:error, reason} ->
                   KittAgent.SystemActions.set_thinking(kitt.id, false)
                   Logger.error("talk_audio: Talk error: #{inspect(reason)}")
+
                   conn
                   |> put_status(:internal_server_error)
                   |> json(%{status: "error", error: inspect(reason), text: user_text})
@@ -100,6 +105,7 @@ defmodule KittAgentWeb.KittController do
             {:error, reason} ->
               KittAgent.SystemActions.set_thinking(kitt.id, false)
               Logger.error("talk_audio: STT error: #{inspect(reason)}")
+
               conn
               |> put_status(:bad_gateway)
               |> json(%{status: "error", error: "STT error: #{inspect(reason)}"})
@@ -110,7 +116,7 @@ defmodule KittAgentWeb.KittController do
 
   def dequeue_talk(conn, %{"id" => id}) do
     with %Kitt{} = _ <- Kitts.get_kitt(id),
-        %Content{audio_path: x} = c when is_binary(x) <- Queue.dequeue(id) do
+         %Content{audio_path: x} = c when is_binary(x) <- Queue.dequeue(id) do
       conn
       |> json(c)
     else
@@ -118,16 +124,19 @@ defmodule KittAgentWeb.KittController do
         Logger.debug(fn -> "dequeue_talk without audio_path: #{inspect(x)}" end)
         nil
 
-      e -> e
+      e ->
+        e
     end
   end
 
   def debug_uploads(conn, _params) do
     uploads_dir = Application.get_env(:kitt_agent, :uploads_dir)
-    files = case File.ls(uploads_dir) do
-      {:ok, list} -> list
-      {:error, reason} -> "Error: #{inspect(reason)}"
-    end
+
+    files =
+      case File.ls(uploads_dir) do
+        {:ok, list} -> list
+        {:error, reason} -> "Error: #{inspect(reason)}"
+      end
 
     conn
     |> json(%{
@@ -137,5 +146,4 @@ defmodule KittAgentWeb.KittController do
       files_in_dir: files
     })
   end
-
 end
