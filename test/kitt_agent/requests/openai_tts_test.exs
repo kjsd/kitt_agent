@@ -243,14 +243,26 @@ defmodule KittAgent.Requests.OpenAITTSTest do
   end
 
   describe "resolve_voice/1, load_speaker_audio_base64/1, and bridge_ui_url/1" do
-    test "uses audio_path base name when present" do
-      kitt = %Kitt{audio_path: "uploads/kitts/custom_voice.wav"}
-      assert OpenAITTS.resolve_voice(kitt) == "custom_voice"
+    test "uses Kitt's uploaded reference audio when present on disk" do
+      kitt = %Kitt{id: Ecto.UUID.generate(), audio_path: "custom_voice.wav"}
+      path = KittAgent.Kitts.resource(kitt, "custom_voice.wav")
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "RIFF_CUSTOM_VOICE_WAV")
+      on_exit(fn -> File.rm_rf(Path.dirname(path)) end)
+
+      assert String.starts_with?(OpenAITTS.resolve_voice(kitt), "kitt-custom_voice-")
     end
 
-    test "falls back to default voice when audio_path is nil or empty" do
-      assert OpenAITTS.resolve_voice(%Kitt{audio_path: nil}) == "nina2"
-      assert OpenAITTS.resolve_voice(%Kitt{audio_path: ""}) == "nina2"
+    test "falls back to bundled priv/audio/kitt.wav when audio_path is nil, empty, or missing" do
+      fallback_path = OpenAITTS.default_reference_audio_path()
+      assert is_binary(fallback_path)
+      assert String.ends_with?(fallback_path, "priv/audio/kitt.wav")
+      assert File.regular?(fallback_path)
+
+      {voice_nil, ^fallback_path} = OpenAITTS.resolve_speaker(%Kitt{audio_path: nil})
+      {voice_empty, ^fallback_path} = OpenAITTS.resolve_speaker(%Kitt{audio_path: ""})
+      assert String.starts_with?(voice_nil, "kitt-default-")
+      assert voice_nil == voice_empty
     end
 
     test "returns nil when audio_path is nil or file does not exist" do
@@ -380,9 +392,9 @@ defmodule KittAgent.Requests.OpenAITTSTest do
       assert state2.uploads == 1
       assert state2.speeches == 3
 
-      # Kitt without local reference audio falls back to "default" when configured voice is missing
+      # Explicit nil speaker_audio_path falls back to "default" when requested voice is missing
       assert {:ok, "RIFF_SYNTHESIZED_KITT_WAV"} =
-               OpenAITTS.call_speech_api("デフォルト音声テスト", "nina2", "zonos", nil, opts)
+               OpenAITTS.call_speech_api("デフォルト音声テスト", "unregistered-voice", "zonos", nil, opts)
     end
   end
 

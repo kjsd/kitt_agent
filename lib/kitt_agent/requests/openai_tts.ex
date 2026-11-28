@@ -18,7 +18,7 @@ defmodule KittAgent.Requests.OpenAITTS do
 
   @default_url "http://nina.local:8080/v1"
   @default_model "tts-1"
-  @default_voice "nina2"
+  @fallback_voice_rel_path "priv/audio/kitt.wav"
   @inter_chunk_silence_sec 0.1
   @prefetch_table :tts_chunk_prefetch
   # ~80ms @ 44.1kHz 16-bit mono (3,528 samples * 2 bytes; strictly 2-byte aligned)
@@ -654,6 +654,7 @@ defmodule KittAgent.Requests.OpenAITTS do
   When the Kitt's reference audio file exists on disk, derives a collision-free
   content-addressed voice ID (`"kitt-<stem>-<sha12>"`) so multiple Kitts with identical
   filenames (or updated recordings) never overwrite each other on `openai-tts-bridge`.
+  When a Kitt has no registered reference audio, falls back to bundled `priv/audio/kitt.wav`.
   """
   def resolve_speaker(%Kitt{id: id, audio_path: audio_path} = kitt)
       when is_binary(audio_path) and audio_path != "" do
@@ -673,18 +674,56 @@ defmodule KittAgent.Requests.OpenAITTS do
 
       {"kitt-#{stem}-#{hash12}", path}
     else
-      _ -> {stem, nil}
+      _ -> default_kitt_speaker()
     end
   end
 
   def resolve_speaker(_kitt) do
-    voice =
-      case KittAgent.Configs.get_config("openai_tts_default_voice", @default_voice) do
-        val when is_binary(val) and val != "" -> val
-        _ -> @default_voice
-      end
+    default_kitt_speaker()
+  end
 
-    {voice, nil}
+  @doc """
+  Returns the absolute path to the bundled fallback `priv/audio/kitt.wav` reference audio.
+  """
+  def default_reference_audio_path do
+    app_priv = Application.app_dir(:kitt_agent, @fallback_voice_rel_path)
+
+    cond do
+      File.regular?(app_priv) ->
+        app_priv
+
+      File.regular?(Path.expand(@fallback_voice_rel_path)) ->
+        Path.expand(@fallback_voice_rel_path)
+
+      true ->
+        nil
+    end
+  end
+
+  defp default_kitt_speaker do
+    case :persistent_term.get({__MODULE__, :default_kitt_speaker}, nil) do
+      {voice_id, path} = cached when is_binary(voice_id) and is_binary(path) ->
+        if File.regular?(path), do: cached, else: load_and_memoize_default_speaker()
+
+      _ ->
+        load_and_memoize_default_speaker()
+    end
+  end
+
+  defp load_and_memoize_default_speaker do
+    with path when is_binary(path) <- default_reference_audio_path(),
+         {:ok, binary} when byte_size(binary) > 0 <- File.read(path) do
+      hash12 =
+        :crypto.hash(:sha256, binary)
+        |> Base.encode16(case: :lower)
+        |> binary_part(0, 12)
+
+      result = {"kitt-default-#{hash12}", path}
+      :persistent_term.put({__MODULE__, :default_kitt_speaker}, result)
+      result
+    else
+      _ -> {"kitt", nil}
+    end
   end
 
   defp sanitize_voice_stem(stem) do
