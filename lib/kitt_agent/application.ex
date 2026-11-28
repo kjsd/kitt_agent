@@ -17,6 +17,7 @@ defmodule KittAgent.Application do
       KittAgent.Summarizer,
       KittAgent.Talks,
       KittAgent.SystemActions,
+      KittAgent.Voice.TurnCoordinator,
       KittAgentWeb.Endpoint
     ]
 

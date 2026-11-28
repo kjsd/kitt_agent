@@ -2,6 +2,7 @@ defmodule KittAgent.Requests.OpenRouter do
   alias KittAgent.Datasets.{Kitt, Content}
   alias KittAgent.{Events, Summarizer, TTS, SystemActions, StageLogger}
   alias KittAgent.Requests.{DialogueProtocol, Prompts, OpenAITTS}
+  alias KittAgent.Voice.TurnBarrier
 
   require Content
   require Logger
@@ -27,7 +28,10 @@ defmodule KittAgent.Requests.OpenRouter do
     end
   end
 
-  def talk(%Kitt{} = kitt, user_text) do
+  def talk(%Kitt{} = kitt, user_text, opts \\ []) do
+    barrier = Keyword.get_lazy(opts, :turn_barrier, fn -> TurnBarrier.new(kitt.id) end)
+    speech_opts = Keyword.put(Keyword.get(opts, :speech_opts, []), :turn_barrier, barrier)
+
     api_key =
       KittAgent.Configs.get_config("api_key") ||
         Application.get_env(:kitt_agent, :keys)[:openrouter]
@@ -57,7 +61,9 @@ defmodule KittAgent.Requests.OpenRouter do
       raw_chunks: [],
       sse_buffer: "",
       protocol: DialogueProtocol.new(),
-      prefetched_count: 0
+      prefetched_count: 0,
+      turn_barrier: barrier,
+      speech_opts: speech_opts
     }
 
     headers = [
@@ -66,66 +72,111 @@ defmodule KittAgent.Requests.OpenRouter do
       {"X-Title", "KJSD"}
     ]
 
-    case post_openrouter_stream(
-           api_url,
-           payload,
-           headers,
-           initial_stream_state,
-           kitt,
-           tts_enabled?
-         ) do
-      {:ok, %{status: 200} = resp} ->
-        with {:ok, res} <- extract_final_response(resp, initial_stream_state, kitt, tts_enabled?) do
-          last_ev |> Events.create_kitt_event(kitt)
-
-          with {:ok, event} <-
-                 Events.make_kitt_event(res)
-                 |> Events.create_kitt_event(kitt) do
-            StageLogger.llm_completed(event.content)
-
-            if tts_enabled? do
-              # TTS will handle enqueuing the SystemAction after audio is generated to sync them.
-              TTS.RequestBroker.exec(kitt, event.content)
-            else
-              SystemActions.set_thinking(kitt.id, false)
-
-              # If TTS is disabled, enqueue SystemAction immediately.
-              if event.content.action == Content.action_system() do
-                SystemActions.Queue.enqueue(kitt.id, event.content)
-              end
-            end
-
-            if(
-              Application.get_env(:kitt_agent, KittAgent.Requests, [])
-              |> Keyword.get(:talk, [])
-              |> Keyword.get(:enable_summarizer, true)
-            ) do
-              Summarizer.exec(kitt)
-            end
-
-            {:ok, event.content}
+    try do
+      case post_openrouter_stream(
+             api_url,
+             payload,
+             headers,
+             initial_stream_state,
+             kitt,
+             tts_enabled?,
+             opts[:req_options] || []
+           ) do
+        {:ok, %{status: 200} = resp} ->
+          if TurnBarrier.aborted?(barrier) do
+            throw(:turn_aborted)
           end
-        else
-          e ->
-            SystemActions.set_thinking(kitt.id, false)
-            Logger.error("OpenRouter talk decode/event error: #{inspect(e)}")
-            {:error, e}
-        end
 
-      {:ok, e} ->
-        SystemActions.set_thinking(kitt.id, false)
-        Logger.error("OpenRouter talk unexpected response: #{inspect(e)}")
-        {:error, e}
+          with {:ok, res} <-
+                 extract_final_response(resp, initial_stream_state, kitt, tts_enabled?) do
+            unless tts_enabled? do
+              TurnBarrier.commit_or_abort!(barrier)
+            end
 
-      {:error, e} ->
-        SystemActions.set_thinking(kitt.id, false)
-        Logger.error("OpenRouter talk transport error: #{inspect(e)}")
-        {:error, e}
+            if TurnBarrier.aborted?(barrier) do
+              throw(:turn_aborted)
+            end
+
+            last_ev |> Events.create_kitt_event(kitt)
+
+            with {:ok, event} <-
+                   Events.make_kitt_event(res)
+                   |> Events.create_kitt_event(kitt) do
+              StageLogger.llm_completed(event.content)
+
+              if tts_enabled? do
+                # Notify sync barrier immediately so mBot2 launches right alongside Chunk 0 audio!
+                TurnBarrier.notify_meta_persisted(barrier, kitt.id, event.content)
+                TTS.RequestBroker.exec(kitt, event.content, speech_opts)
+              else
+                SystemActions.set_thinking(kitt.id, false)
+
+                if event.content.action == Content.action_system() and
+                     TurnBarrier.claim_system_action_dispatch?(barrier) do
+                  SystemActions.Queue.enqueue(kitt.id, event.content)
+                end
+
+                TurnBarrier.finish(barrier)
+              end
+
+              if(
+                Application.get_env(:kitt_agent, KittAgent.Requests, [])
+                |> Keyword.get(:talk, [])
+                |> Keyword.get(:enable_summarizer, true)
+              ) do
+                Summarizer.exec(kitt)
+              end
+
+              {:ok, event.content}
+            end
+          else
+            e ->
+              TurnBarrier.finish(barrier)
+              SystemActions.set_thinking(kitt.id, false)
+              Logger.error("OpenRouter talk decode/event error: #{inspect(e)}")
+              {:error, e}
+          end
+
+        {:ok, e} ->
+          TurnBarrier.finish(barrier)
+          SystemActions.set_thinking(kitt.id, false)
+          Logger.error("OpenRouter talk unexpected response: #{inspect(e)}")
+          {:error, e}
+
+        {:error, e} ->
+          TurnBarrier.finish(barrier)
+          SystemActions.set_thinking(kitt.id, false)
+          Logger.error("OpenRouter talk transport error: #{inspect(e)}")
+          {:error, e}
+      end
+    catch
+      :throw, :turn_aborted ->
+        TurnBarrier.finish(barrier)
+
+        Logger.info(
+          "🔄 OpenRouter turn cooperatively aborted for utterance coalescing (kitt=#{kitt.id})"
+        )
+
+        {:error, :cancelled}
     end
   end
 
-  defp post_openrouter_stream(api_url, payload, headers, initial_stream_state, kitt, tts_enabled?) do
+  defp post_openrouter_stream(
+         api_url,
+         payload,
+         headers,
+         initial_stream_state,
+         kitt,
+         tts_enabled?,
+         extra_req_opts
+       ) do
+    barrier = initial_stream_state.turn_barrier
+
     into_fun = fn {:data, chunk}, {req, resp} ->
+      if TurnBarrier.aborted?(barrier) do
+        throw(:turn_aborted)
+      end
+
       if resp.status == 200 do
         state = Map.get(resp.private, :openrouter_stream, initial_stream_state)
         new_state = consume_stream_chunk(state, chunk, kitt, tts_enabled?)
@@ -142,12 +193,18 @@ defmodule KittAgent.Requests.OpenRouter do
       end
     end
 
-    case Req.post(api_url,
-           json: payload,
-           into: into_fun,
-           receive_timeout: @receive_timeout,
-           headers: headers
-         ) do
+    req_opts =
+      Keyword.merge(
+        [
+          json: payload,
+          into: into_fun,
+          receive_timeout: @receive_timeout,
+          headers: headers
+        ],
+        extra_req_opts
+      )
+
+    case Req.post(api_url, req_opts) do
       {:ok, %{status: status}} when status in [400, 422] and is_map_key(payload, :reasoning) ->
         model = payload[:model]
 
@@ -164,7 +221,8 @@ defmodule KittAgent.Requests.OpenRouter do
           headers,
           initial_stream_state,
           kitt,
-          tts_enabled?
+          tts_enabled?,
+          extra_req_opts
         )
 
       other ->
@@ -229,7 +287,7 @@ defmodule KittAgent.Requests.OpenRouter do
   defp maybe_trigger_tts_prefetch(state, %Kitt{} = kitt, mood, ready_chunks, true)
        when is_binary(mood) and is_list(ready_chunks) and
               length(ready_chunks) > state.prefetched_count do
-    OpenAITTS.prefetch_chunks_async(kitt, mood, ready_chunks)
+    OpenAITTS.prefetch_chunks_async(kitt, mood, ready_chunks, state[:speech_opts] || [])
     %{state | prefetched_count: length(ready_chunks)}
   end
 

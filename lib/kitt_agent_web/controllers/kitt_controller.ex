@@ -21,9 +21,15 @@ defmodule KittAgentWeb.KittController do
     json(conn, kitt)
   end
 
-  def ws(conn, %{"id" => id}) do
+  def ws(conn, %{"id" => id} = params) do
+    protocol_version = if params["v"] == "2", do: 2, else: 1
+
     conn
-    |> WebSockAdapter.upgrade(KittAgentWeb.TalkerSocket, %{kitt_id: id}, timeout: 120_000)
+    |> WebSockAdapter.upgrade(
+      KittAgentWeb.TalkerSocket,
+      %{kitt_id: id, protocol_version: protocol_version},
+      timeout: 120_000
+    )
     |> halt()
   end
 
