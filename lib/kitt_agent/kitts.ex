@@ -3,7 +3,7 @@ defmodule KittAgent.Kitts do
 
   alias KittAgent.Repo
   alias KittAgent.Datasets.Kitt
-  alias KittAgent.{SystemActions, TTS, Talks}
+  alias KittAgent.{ContextCache, SystemActions, TTS, Talks}
 
   use BasicContexts,
     repo: Repo,
@@ -60,32 +60,59 @@ defmodule KittAgent.Kitts do
 
   defp path2resource(_, _), do: :ok
 
+  def get_cached_kitt(id), do: ContextCache.get_kitt(id)
+
   def create(%{"audio_path" => path} = attr) do
-    with {:ok, x} <- create_kitt(attr) do
-      path2resource(path, x)
-      update_kitt(x, %{"audio_path" => path(x, Path.basename(path))})
+    with {:ok, x} <- create_kitt(attr),
+         {:ok, updated} <-
+           (
+             path2resource(path, x)
+             update_kitt(x, %{"audio_path" => path(x, Path.basename(path))})
+           ) do
+      ContextCache.invalidate_kitt(updated.id)
+      {:ok, updated}
     end
   end
 
-  def create(x), do: create_kitt(x)
+  def create(x) do
+    case create_kitt(x) do
+      {:ok, created} = res ->
+        ContextCache.invalidate_kitt(created.id)
+        res
+
+      other ->
+        other
+    end
+  end
 
   def update(%Kitt{} = kitt, %{"audio_path" => new} = attr) do
     with {:ok, x} = res <- update_kitt(kitt, attr) do
       delete_audio(kitt)
 
-      if is_binary(new) do
-        path2resource(new, kitt)
-        update_kitt(x, %{"audio_path" => path(x, Path.basename(new))})
-      else
-        res
-      end
+      final_res =
+        if is_binary(new) do
+          path2resource(new, kitt)
+          update_kitt(x, %{"audio_path" => path(x, Path.basename(new))})
+        else
+          res
+        end
+
+      ContextCache.invalidate_kitt(kitt.id)
+      final_res
     end
   end
 
-  def update(%Kitt{} = kitt, attr), do: update_kitt(kitt, attr)
+  def update(%Kitt{} = kitt, attr) do
+    res = update_kitt(kitt, attr)
+    ContextCache.invalidate_kitt(kitt.id)
+    res
+  end
 
   def delete(%Kitt{id: id} = kitt) do
     with {:ok, _} = x <- delete_kitt(kitt) do
+      ContextCache.invalidate_kitt(id)
+      ContextCache.invalidate_memory(id)
+
       kitt
       |> resource()
       |> File.rm_rf!()

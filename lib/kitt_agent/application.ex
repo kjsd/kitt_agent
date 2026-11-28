@@ -10,12 +10,14 @@ defmodule KittAgent.Application do
     children = [
       KittAgentWeb.Telemetry,
       KittAgent.Repo,
+      KittAgent.ContextCache,
       {DNSCluster, query: Application.get_env(:kitt_agent, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: KittAgent.PubSub},
       KittAgent.TTS,
       KittAgent.Summarizer,
       KittAgent.Talks,
       KittAgent.SystemActions,
+      KittAgent.Voice.TurnCoordinator,
       KittAgentWeb.Endpoint
     ]
 

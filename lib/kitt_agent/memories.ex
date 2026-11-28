@@ -11,9 +11,13 @@ defmodule KittAgent.Memories do
     attrs: [singular: :memory, plural: :memories, schema: Memory]
 
   def create_memory(%Kitt{} = kitt, content) do
-    kitt
-    |> Ecto.build_assoc(:memories, %{content: content})
-    |> Repo.insert()
+    res =
+      kitt
+      |> Ecto.build_assoc(:memories, %{content: content})
+      |> Repo.insert()
+
+    KittAgent.ContextCache.invalidate_memory(kitt.id)
+    res
   end
 
   def last_memory(%Kitt{} = kitt) do

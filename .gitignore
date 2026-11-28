@@ -37,6 +37,7 @@ npm-debug.log
 
 /config/*.secret.exs
 *.wav
+!priv/audio/kitt.wav
 /kitt-agent.yml
 # Uploaded files
 /uploads/
