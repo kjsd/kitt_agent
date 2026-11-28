@@ -187,6 +187,12 @@ defmodule KittAgent.Voice.RealtimeV2Test do
 
       assert_receive {:turn_executed, "止まれ！"}, 1_000
       assert ws_state.held_utterances == []
+
+      # Also verify empty/noise STT pushes `stt_ignored` so Android immediately returns to LISTENING
+      {:push, {:text, ignored_json}, _ws_state} =
+        TalkerSocket.handle_info({:stt_result, 3, {:ok, ""}}, %{ws_state | in_flight_stt: 1})
+
+      assert %{"type" => "stt_ignored", "seq" => 3} = Jason.decode!(ignored_json)
     end
   end
 

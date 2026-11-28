@@ -182,7 +182,7 @@ defmodule KittAgentWeb.TalkerSocket do
   end
 
   @impl true
-  def handle_info({:stt_result, _seq, stt_res}, state) do
+  def handle_info({:stt_result, seq, stt_res}, state) do
     in_flight = max(0, state.in_flight_stt - 1)
 
     recognized =
@@ -202,7 +202,13 @@ defmodule KittAgentWeb.TalkerSocket do
       %{state | in_flight_stt: in_flight, held_utterances: held}
       |> maybe_flush_or_hold()
 
-    {:ok, next_state}
+    if recognized == "" and in_flight == 0 and next_state.held_utterances == [] and
+         not next_state.vad_active do
+      msg = Jason.encode!(%{type: "stt_ignored", seq: seq})
+      {:push, {:text, msg}, next_state}
+    else
+      {:ok, next_state}
+    end
   end
 
   def handle_info(:flush_held_timeout, state) do
