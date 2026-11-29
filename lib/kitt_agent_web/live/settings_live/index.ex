@@ -3,7 +3,7 @@ defmodule KittAgentWeb.SettingsLive.Index do
 
   alias KittAgent.Configs
   alias KittAgent.Requests.{OpenRouter, OpenAITTS}
-  alias KittAgent.Voice.WhisperClient
+  alias KittAgent.Voice.{VoiceprintClient, WhisperClient}
 
   @impl true
   def mount(_params, _session, socket) do
@@ -17,6 +17,7 @@ defmodule KittAgentWeb.SettingsLive.Index do
       |> Map.put_new("stt_url", "https://api.openai.com/v1/audio/transcriptions")
       |> Map.put_new("stt_model", "whisper-1")
       |> Map.put_new("stt_key", "")
+      |> Map.put_new("voiceprint_url", "http://nina.local:8001/v1/audio/embeddings")
 
     models =
       case OpenRouter.list_models() do
@@ -114,6 +115,20 @@ defmodule KittAgentWeb.SettingsLive.Index do
 
       {:error, msg} ->
         {:noreply, put_flash(socket, :error, "STT: #{msg}")}
+    end
+  end
+
+  def handle_event("save_all", %{"action" => "check_voiceprint"} = params, socket) do
+    url =
+      params["voiceprint_url"] || socket.assigns.configs["voiceprint_url"] ||
+        VoiceprintClient.default_url()
+
+    case VoiceprintClient.check_connection(url) do
+      {:ok, msg} ->
+        {:noreply, put_flash(socket, :info, "Voiceprint: #{msg}")}
+
+      {:error, msg} ->
+        {:noreply, put_flash(socket, :error, "Voiceprint: #{msg}")}
     end
   end
 

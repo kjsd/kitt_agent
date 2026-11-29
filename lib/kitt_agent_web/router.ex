@@ -24,6 +24,7 @@ defmodule KittAgentWeb.Router do
 
     live "/activities", ActivityLive.Index, :index
     live "/memories", MemoryLive.Index, :index
+    live "/speakers", SpeakerLive.Index, :index
     live "/settings", SettingsLive.Index, :index
   end
 

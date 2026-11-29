@@ -15,10 +15,10 @@ defmodule KittAgentWeb.TalkerSocket do
   """
   @behaviour WebSock
 
-  alias KittAgent.{ContextCache, Talks}
+  alias KittAgent.{ContextCache, Speakers, Talks}
   alias KittAgent.Datasets.Content
   alias KittAgent.Talks.Queue
-  alias KittAgent.Voice.{TurnCoordinator, WhisperClient}
+  alias KittAgent.Voice.{AcousticFeatures, TurnCoordinator, WhisperClient}
 
   require Logger
 
@@ -49,9 +49,11 @@ defmodule KittAgentWeb.TalkerSocket do
       pcm_bytes: 0,
       in_flight_stt: 0,
       held_utterances: [],
+      held_audio_obs: nil,
       hold_timer_ref: nil,
       hold_timeout_ms: Map.get(opts, :hold_timeout_ms, @default_hold_timeout_ms),
       stt_opts: Map.get(opts, :stt_opts, []),
+      voiceprint_opts: Map.get(opts, :voiceprint_opts, []),
       turn_opts: Map.get(opts, :turn_opts, []),
       callers: callers
     }
@@ -141,10 +143,30 @@ defmodule KittAgentWeb.TalkerSocket do
           seq = state.stream_seq || 0
           callers = state.callers
           stt_opts = state.stt_opts
+          vp_opts = state.voiceprint_opts
 
           Task.start(fn ->
             Process.put(:"$callers", callers)
+
+            obs_task =
+              Task.async(fn ->
+                Process.put(:"$callers", callers)
+                Speakers.observe_audio(wav_bin, vp_opts)
+              end)
+
             res = WhisperClient.transcribe(wav_bin, stt_opts)
+
+            audio_obs =
+              case Task.yield(obs_task, 250) do
+                {:ok, obs} ->
+                  obs
+
+                _ ->
+                  Task.shutdown(obs_task, :brutal_kill)
+                  AcousticFeatures.analyze_binary(wav_bin) |> Map.put(:voiceprint, nil)
+              end
+
+            send(ws_pid, {:audio_obs_result, seq, audio_obs})
             send(ws_pid, {:stt_result, seq, res})
           end)
 
@@ -182,6 +204,11 @@ defmodule KittAgentWeb.TalkerSocket do
   end
 
   @impl true
+  def handle_info({:audio_obs_result, _seq, audio_obs}, state) do
+    merged_obs = Speakers.prefer_richer_audio_obs(state.held_audio_obs, audio_obs)
+    {:ok, %{state | held_audio_obs: merged_obs}}
+  end
+
   def handle_info({:stt_result, seq, stt_res}, state) do
     in_flight = max(0, state.in_flight_stt - 1)
 
@@ -205,7 +232,7 @@ defmodule KittAgentWeb.TalkerSocket do
     if recognized == "" and in_flight == 0 and next_state.held_utterances == [] and
          not next_state.vad_active do
       msg = Jason.encode!(%{type: "stt_ignored", seq: seq})
-      {:push, {:text, msg}, next_state}
+      {:push, {:text, msg}, %{next_state | held_audio_obs: nil}}
     else
       {:ok, next_state}
     end
@@ -273,16 +300,42 @@ defmodule KittAgentWeb.TalkerSocket do
   end
 
   defp flush_held_utterances_now(%{held_utterances: []} = state) do
-    cancel_hold_timer(state)
+    state |> cancel_hold_timer() |> Map.put(:held_audio_obs, nil)
   end
 
   defp flush_held_utterances_now(%{held_utterances: phrases} = state) do
     state = cancel_hold_timer(state)
     combined = Enum.join(phrases, " ")
-    turn_opts = Keyword.put_new(state.turn_opts, :callers, state.callers)
+
+    speaker_res =
+      safe_identify_speaker(state.kitt_id, combined, state.held_audio_obs, state.callers)
+
+    turn_opts =
+      state.turn_opts
+      |> Keyword.put_new(:callers, state.callers)
+      |> Keyword.put(:speaker_identified?, true)
+      |> maybe_put_speaker_opt(speaker_res)
+
     _ = TurnCoordinator.submit_utterance(state.kitt_id, combined, turn_opts)
-    %{state | held_utterances: []}
+    %{state | held_utterances: [], held_audio_obs: nil}
   end
+
+  defp safe_identify_speaker(kitt_id, text, audio_obs, callers) do
+    try do
+      Process.put(:"$callers", callers)
+      Speakers.identify_and_learn(kitt_id, text, audio_obs)
+    rescue
+      e ->
+        Logger.warning("TalkerSocket speaker ID skipped: #{inspect(e)}")
+        nil
+    end
+  end
+
+  defp maybe_put_speaker_opt(opts, %{name: name, confidence: :high}) when is_binary(name) do
+    Keyword.put_new(opts, :speaker, name)
+  end
+
+  defp maybe_put_speaker_opt(opts, _), do: opts
 
   defp arm_hold_timer(%{hold_timer_ref: ref} = state) when is_reference(ref), do: state
 
