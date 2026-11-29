@@ -1,6 +1,6 @@
 defmodule KittAgent.Requests.OpenRouter do
   alias KittAgent.Datasets.{Kitt, Content}
-  alias KittAgent.{Events, Summarizer, TTS, SystemActions, StageLogger}
+  alias KittAgent.{Events, TTS, SystemActions, StageLogger}
   alias KittAgent.Requests.{DialogueProtocol, Prompts, OpenAITTS}
   alias KittAgent.Voice.TurnBarrier
 
@@ -40,7 +40,12 @@ defmodule KittAgent.Requests.OpenRouter do
       KittAgent.Configs.get_config("api_url") ||
         Application.get_env(:kitt_agent, :api_urls)[:openrouter]
 
-    last_ev = Events.make_user_talk_event(user_text)
+    last_ev =
+      Events.make_user_talk_event(user_text,
+        speaker: opts[:speaker],
+        speaker_type: opts[:speaker_type],
+        speaker_kitt_id: opts[:speaker_kitt_id]
+      )
 
     tts_enabled? =
       Application.get_env(:kitt_agent, KittAgent.Requests, [])
@@ -124,7 +129,7 @@ defmodule KittAgent.Requests.OpenRouter do
                 |> Keyword.get(:talk, [])
                 |> Keyword.get(:enable_summarizer, true)
               ) do
-                Summarizer.exec(kitt)
+                KittAgent.MemoryMind.notify_turn_completed_async(kitt)
               end
 
               {:ok, event.content}
@@ -332,6 +337,13 @@ defmodule KittAgent.Requests.OpenRouter do
   end
 
   def summary(%Kitt{} = kitt, [_ | _] = events) do
+    chat_completion(Prompts.summary(kitt, events))
+  end
+
+  @doc """
+  Executes a non-streaming OpenRouter chat completion request (used by `Hippocampus` consolidation).
+  """
+  def chat_completion(payload) when is_map(payload) do
     api_key =
       KittAgent.Configs.get_config("api_key") ||
         Application.get_env(:kitt_agent, :keys)[:openrouter]
@@ -341,7 +353,7 @@ defmodule KittAgent.Requests.OpenRouter do
         Application.get_env(:kitt_agent, :api_urls)[:openrouter]
 
     case Req.post(api_url,
-           json: Prompts.summary(kitt, events),
+           json: payload,
            receive_timeout: @receive_timeout,
            headers: [
              {"Authorization", "Bearer #{api_key}"},
@@ -351,7 +363,7 @@ defmodule KittAgent.Requests.OpenRouter do
          ) do
       {:ok, %{status: 200, body: resp_body}} ->
         with [choice | _] <- resp_body["choices"],
-             res <- choice["message"]["content"] do
+             res when is_binary(res) <- choice["message"]["content"] do
           {:ok, res}
         else
           e ->
@@ -359,11 +371,11 @@ defmodule KittAgent.Requests.OpenRouter do
         end
 
       {:ok, e} ->
-        Logger.error("OpenRouter summary unexpected response: #{inspect(e)}")
+        Logger.error("OpenRouter chat_completion unexpected response: #{inspect(e)}")
         {:error, e}
 
       {:error, e} ->
-        Logger.error("OpenRouter summary transport error: #{inspect(e)}")
+        Logger.error("OpenRouter chat_completion transport error: #{inspect(e)}")
         {:error, e}
     end
   end

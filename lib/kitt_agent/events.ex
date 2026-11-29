@@ -53,14 +53,36 @@ defmodule KittAgent.Events do
   @recent 20
   @anchor_bucket 12
 
-  def make_user_talk_event(text) do
-    %Event{
-      role: "user",
-      content: %{
+  def make_user_talk_event(text, opts \\ []) do
+    speaker = Keyword.get(opts, :speaker)
+    speaker_type = Keyword.get(opts, :speaker_type)
+    speaker_kitt_id = Keyword.get(opts, :speaker_kitt_id)
+
+    content =
+      %{
         action: "Talk",
         message: text,
         status: Content.status_completed()
       }
+      |> then(
+        &if(is_binary(speaker) and speaker != "", do: Map.put(&1, :speaker, speaker), else: &1)
+      )
+      |> then(
+        &if(is_binary(speaker_type) and speaker_type != "",
+          do: Map.put(&1, :speaker_type, speaker_type),
+          else: &1
+        )
+      )
+      |> then(
+        &if(is_binary(speaker_kitt_id) and speaker_kitt_id != "",
+          do: Map.put(&1, :speaker_kitt_id, speaker_kitt_id),
+          else: &1
+        )
+      )
+
+    %Event{
+      role: "user",
+      content: content
     }
   end
 
@@ -220,6 +242,28 @@ defmodule KittAgent.Events do
   def list_since(%Kitt{} = kitt, _) do
     list_events(nil, %{kitt: kitt}, asc: :inserted_at)
     |> elem(0)
+  end
+
+  def list_since_id(%Kitt{id: kitt_id}, since_id, max_limit \\ 32)
+      when is_binary(kitt_id) and kitt_id != "" do
+    base =
+      Event
+      |> where([e], e.kitt_id == ^kitt_id)
+      |> preload([:kitt, :content])
+
+    if is_integer(since_id) do
+      base
+      |> where([e], e.id > ^since_id)
+      |> order_by([e], asc: e.id)
+      |> limit(^max_limit)
+      |> Repo.all()
+    else
+      base
+      |> order_by([e], desc: e.inserted_at, desc: e.id)
+      |> limit(^max_limit)
+      |> Repo.all()
+      |> Enum.reverse()
+    end
   end
 
   def with_timestamp(%Content{inserted_at: ts} = content),
