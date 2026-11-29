@@ -33,13 +33,22 @@ defmodule KittAgentWeb.KittController do
     |> halt()
   end
 
-  def talk(conn, %{"id" => id, "text" => user_text}) do
+  def talk(conn, %{"id" => id, "text" => user_text} = params) do
+    opts =
+      []
+      |> maybe_put_opt(:speaker, params["speaker"])
+      |> maybe_put_opt(:speaker_type, params["speaker_type"])
+      |> maybe_put_opt(:speaker_kitt_id, params["speaker_kitt_id"])
+
     with %Kitt{} = kitt <- Kitts.get_cached_kitt(id),
-         {:ok, res} <- kitt |> KittAgent.talk(user_text) do
+         {:ok, res} <- kitt |> KittAgent.talk(user_text, opts) do
       conn
       |> json(res)
     end
   end
+
+  defp maybe_put_opt(opts, _key, val) when val in [nil, ""], do: opts
+  defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
 
   def talk_audio(conn, %{"id" => id} = params) do
     case Kitts.get_cached_kitt(id) do

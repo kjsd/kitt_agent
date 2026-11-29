@@ -11,6 +11,7 @@ defmodule KittAgentWeb.SettingsLive.Index do
       Configs.all_configs()
       |> Map.put_new("default_lang", "Japanese")
       |> Map.put_new("default_timezone", "Asia/Tokyo")
+      |> Map.put_new("embedding_model", "openai/text-embedding-3-small")
       |> Map.put_new("openai_tts_url", "http://nina.local:8080/v1")
       |> Map.put_new("openai_tts_model", "tts-1")
       |> Map.put_new("stt_url", "https://api.openai.com/v1/audio/transcriptions")
