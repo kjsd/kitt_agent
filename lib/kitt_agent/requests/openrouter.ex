@@ -40,9 +40,25 @@ defmodule KittAgent.Requests.OpenRouter do
       KittAgent.Configs.get_config("api_url") ||
         Application.get_env(:kitt_agent, :api_urls)[:openrouter]
 
+    resolved_speaker =
+      if Keyword.get(opts, :speaker_identified?, false) do
+        opts[:speaker]
+      else
+        try do
+          case KittAgent.Speakers.identify_and_learn(kitt, user_text, nil,
+                 speaker: opts[:speaker]
+               ) do
+            %{name: name, confidence: :high} -> name
+            _ -> opts[:speaker]
+          end
+        rescue
+          _ -> opts[:speaker]
+        end
+      end
+
     last_ev =
       Events.make_user_talk_event(user_text,
-        speaker: opts[:speaker],
+        speaker: resolved_speaker,
         speaker_type: opts[:speaker_type],
         speaker_kitt_id: opts[:speaker_kitt_id]
       )

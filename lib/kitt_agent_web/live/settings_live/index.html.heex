@@ -280,6 +280,38 @@
               </button>
             </div>
 
+            <div class="divider">Voiceprint Speaker ID (Phase 2A)</div>
+
+            <div class="form-control w-full">
+              <label class="label">
+                <span class="label-text">Voiceprint Embedding API URL</span>
+                <span class="label-text-alt text-gray-500">
+                  default: http://nina.local:8001/v1/audio/embeddings (256d WeSpeaker ONNX)
+                </span>
+              </label>
+              <input
+                type="text"
+                name="voiceprint_url"
+                value={@configs["voiceprint_url"] || "http://nina.local:8001/v1/audio/embeddings"}
+                class="input input-bordered w-full"
+                placeholder="http://nina.local:8001/v1/audio/embeddings"
+              />
+            </div>
+
+            <div class="flex items-center justify-between gap-2 mt-2">
+              <span class="text-xs text-gray-500">
+                ※未起動時や `off` 指定時は Pure Elixir 音響 F0＋口調シグネチャへ自動フォールバックします
+              </span>
+              <button
+                type="submit"
+                name="action"
+                value="check_voiceprint"
+                class="btn btn-sm btn-outline"
+              >
+                Check Voiceprint Connection
+              </button>
+            </div>
+
             <div class="card-actions justify-end mt-6">
               <button type="submit" name="action" value="save" class="btn btn-primary">
                 Save All Settings
@@ -369,6 +401,25 @@
             />
           </svg>
           Memories
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/speakers"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"
+            />
+          </svg>
+          Speakers
         </a>
       </li>
       <div class="divider"></div>

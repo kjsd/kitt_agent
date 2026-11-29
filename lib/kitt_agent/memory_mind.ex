@@ -52,7 +52,7 @@ defmodule KittAgent.MemoryMind do
   def get_working_mind(kitt_id, opts) when is_binary(kitt_id) and kitt_id != "" do
     default = %{rolling_digest: "", active_threads: []}
 
-    if enabled?(opts) do
+    if read_enabled?(opts) do
       table = ensure_table()
 
       case :ets.lookup(table, {:working_mind, kitt_id}) do
@@ -120,7 +120,7 @@ defmodule KittAgent.MemoryMind do
   def get_associative_buffer(%Kitt{id: id}, opts), do: get_associative_buffer(id, opts)
 
   def get_associative_buffer(kitt_id, opts) when is_binary(kitt_id) and kitt_id != "" do
-    if enabled?(opts) do
+    if read_enabled?(opts) do
       table = ensure_table()
 
       case :ets.lookup(table, {:associative_buffer, kitt_id}) do
@@ -170,7 +170,7 @@ defmodule KittAgent.MemoryMind do
     buffered = get_associative_buffer(kitt_id, opts)
 
     reflex =
-      if enabled?(opts) and
+      if read_enabled?(opts) and
            ((is_binary(last_user_text) and String.trim(last_user_text) != "") or
               not is_nil(opts[:speaker_name]) or not is_nil(opts[:speaker_kitt_id])) do
         try do
@@ -473,6 +473,13 @@ defmodule KittAgent.MemoryMind do
     end
 
     :ok
+  end
+
+  def read_enabled?(opts \\ []) do
+    case Keyword.fetch(opts, :enabled) do
+      {:ok, val} -> val == true
+      :error -> Application.get_env(:kitt_agent, :memory_mind_enabled, true) == true
+    end
   end
 
   def enabled?(opts \\ []) do
