@@ -1,0 +1,357 @@
+<div class="drawer lg:drawer-open">
+  <input id="my-drawer" type="checkbox" class="drawer-toggle" />
+
+  <div class="drawer-content flex flex-col bg-base-100 min-h-screen">
+    <div class="navbar bg-base-100 border-b border-base-200 w-full sticky top-0 z-10">
+      <div class="flex-none lg:hidden">
+        <label for="my-drawer" aria-label="open sidebar" class="btn btn-square btn-ghost">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+            class="inline-block w-6 h-6 stroke-current"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M4 6h16M4 12h16M4 18h16"
+            />
+          </svg>
+        </label>
+      </div>
+      <div class="flex-1">
+        <span class="btn btn-ghost text-xl">🎙️ Speaker Profiles (Voiceprint &amp; Style ID)</span>
+      </div>
+      <div class="flex-none pr-4">
+        <button class="btn btn-primary btn-sm" phx-click="new_profile">
+          + New Speaker
+        </button>
+      </div>
+    </div>
+
+    <main class="p-6 max-w-6xl w-full mx-auto space-y-6">
+      <div class="alert bg-base-200 border border-base-300 text-sm">
+        <div>
+          <div class="font-semibold">
+            Zero-Enrollment Voiceprint &amp; Acoustic Speaker Identification
+          </div>
+          <div class="opacity-80 mt-1">
+            話者が会話の中で自然に自己紹介（「ぼく、たろうだよ！」「俺は賢嗣」など）すると、声紋（256次元 WeSpeaker ベクトル）・声の高さ（基本周波数 F0）・口調シグネチャが自動学習され、すべての Kitt で共有されます。声紋サーバ URL:
+            <code class="px-1.5 py-0.5 rounded bg-base-300 text-xs">{@voiceprint_url}</code>
+          </div>
+        </div>
+      </div>
+
+      <%= if @profiles == [] do %>
+        <div class="card bg-base-200 border border-base-300">
+          <div class="card-body items-center text-center py-12">
+            <h3 class="text-lg font-bold">No Speaker Profiles Learned Yet</h3>
+            <p class="text-sm opacity-75 max-w-md">
+              Kitt に向かって「俺は○○だよ！」と名乗って話しかけるか、右上の「+ New Speaker」から登録できます。
+            </p>
+          </div>
+        </div>
+      <% else %>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <%= for p <- @profiles do %>
+            <div class="card bg-base-100 border border-base-300 shadow-sm">
+              <div class="card-body p-5 space-y-3">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <h3 class="text-lg font-bold">👤 {p.name}</h3>
+                      <%= if p.voiceprint do %>
+                        <span class="badge badge-success badge-sm">256d Voiceprint</span>
+                      <% else %>
+                        <span class="badge badge-ghost badge-sm">Acoustic / Style Only</span>
+                      <% end %>
+                      <%= if p.is_locked do %>
+                        <span class="badge badge-warning badge-sm">🔒 Locked</span>
+                      <% end %>
+                    </div>
+                    <div class="text-xs opacity-60 mt-1">
+                      Samples: {p.sample_count}
+                      <%= if p.last_seen_at do %>
+                        · Last seen: {Calendar.strftime(p.last_seen_at, "%Y-%m-%d %H:%M UTC")}
+                      <% end %>
+                    </div>
+                  </div>
+
+                  <div class="flex items-center gap-1">
+                    <button
+                      class="btn btn-xs btn-ghost"
+                      phx-click="toggle_lock"
+                      phx-value-id={p.id}
+                      title="Lock/Unlock automatic voiceprint updates"
+                    >
+                      {if p.is_locked, do: "🔓 Unlock", else: "🔒 Lock"}
+                    </button>
+                    <button
+                      class="btn btn-xs btn-outline"
+                      phx-click="edit_profile"
+                      phx-value-id={p.id}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      class="btn btn-xs btn-error btn-outline"
+                      phx-click="delete_profile"
+                      phx-value-id={p.id}
+                      data-confirm={"Delete speaker profile \"#{p.name}\"?"}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap gap-2 text-xs">
+                  <%= if p.pitch_hz_mean do %>
+                    <span class="badge badge-outline">
+                      Pitch F0: {p.pitch_hz_mean} Hz
+                      <%= if p.pitch_hz_std do %>
+                        (±{p.pitch_hz_std})
+                      <% end %>
+                    </span>
+                    <% {band_text, band_cls} = pitch_band_label(p.pitch_hz_mean) %>
+                    <span class={"badge badge-sm #{band_cls}"}>{band_text}</span>
+                  <% end %>
+                  <%= if p.speech_rate_cps do %>
+                    <span class="badge badge-outline">Pace: {p.speech_rate_cps} chars/s</span>
+                  <% end %>
+                </div>
+
+                <%= if (p.style_markers || []) != [] do %>
+                  <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span class="opacity-65">Style markers:</span>
+                    <%= for m <- p.style_markers do %>
+                      <span class="badge badge-neutral badge-xs py-2 px-2">「{m}」</span>
+                    <% end %>
+                  </div>
+                <% end %>
+
+                <%= if is_binary(p.notes) and p.notes != "" do %>
+                  <p class="text-sm opacity-80 bg-base-200 rounded p-2 whitespace-pre-wrap">
+                    {p.notes}
+                  </p>
+                <% end %>
+              </div>
+            </div>
+          <% end %>
+        </div>
+      <% end %>
+    </main>
+
+    <%= if @modal_profile && @form do %>
+      <div class="modal modal-open">
+        <div class="modal-box max-w-lg">
+          <h3 class="font-bold text-lg mb-4">
+            {if @modal_profile.id, do: "Edit Speaker Profile", else: "New Speaker Profile"}
+          </h3>
+
+          <.form for={@form} id="speaker-profile-form" phx-submit="save_profile" class="space-y-4">
+            <div class="form-control">
+              <label class="label"><span class="label-text">Speaker Name</span></label>
+              <input
+                type="text"
+                name="speaker_profile[name]"
+                value={@form[:name].value}
+                required
+                class="input input-bordered w-full"
+                placeholder="例: 賢嗣 / たろう / はな"
+              />
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="form-control">
+                <label class="label">
+                  <span class="label-text">Mean Pitch F0 (Hz)</span>
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  name="speaker_profile[pitch_hz_mean]"
+                  value={@form[:pitch_hz_mean].value}
+                  class="input input-bordered w-full"
+                  placeholder="例: 125.0"
+                />
+              </div>
+
+              <div class="form-control">
+                <label class="label">
+                  <span class="label-text">Lock Centroid</span>
+                </label>
+                <select name="speaker_profile[is_locked]" class="select select-bordered w-full">
+                  <option value="false" selected={!@form[:is_locked].value}>
+                    Unlocked (Auto-refine)
+                  </option>
+                  <option value="true" selected={@form[:is_locked].value == true}>
+                    Locked (Fixed)
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-control">
+              <label class="label">
+                <span class="label-text">Style Markers (comma-separated)</span>
+              </label>
+              <input
+                type="text"
+                name="speaker_profile[style_markers_csv]"
+                value={format_markers_csv(@modal_profile.style_markers)}
+                class="input input-bordered w-full"
+                placeholder="例: 俺, やろ, だぜ"
+              />
+            </div>
+
+            <div class="form-control">
+              <label class="label"><span class="label-text">Notes</span></label>
+              <textarea
+                name="speaker_profile[notes]"
+                rows="2"
+                class="textarea textarea-bordered w-full"
+                placeholder="Optional memo"
+              >{@form[:notes].value}</textarea>
+            </div>
+
+            <div class="modal-action">
+              <button type="button" class="btn" phx-click="close_modal">Cancel</button>
+              <button type="submit" class="btn btn-primary">Save</button>
+            </div>
+          </.form>
+        </div>
+        <div class="modal-backdrop" phx-click="close_modal"></div>
+      </div>
+    <% end %>
+  </div>
+
+  <div class="drawer-side z-20">
+    <label for="my-drawer" aria-label="close sidebar" class="drawer-overlay"></label>
+    <ul class="menu p-4 w-80 min-h-full bg-base-200 text-base-content">
+      <li class="mb-4 text-lg font-bold px-4">KITT Agent</li>
+      <li>
+        <a href={~p"/kitt-web"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
+            />
+          </svg>
+          Dashboard
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/kitts"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
+            />
+          </svg>
+          KITTs
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/activities"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+            />
+          </svg>
+          Activities
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/memories"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"
+            />
+          </svg>
+          Memories
+        </a>
+      </li>
+      <li>
+        <a class="active" href={~p"/kitt-web/speakers"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"
+            />
+          </svg>
+          Speakers
+        </a>
+      </li>
+      <div class="divider"></div>
+      <li>
+        <a href={~p"/kitt-web/settings"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+            />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+            />
+          </svg>
+          Settings
+        </a>
+      </li>
+      <li><a href="https://github.com/kjsd/kitt_agent" target="_blank">Documentation</a></li>
+    </ul>
+  </div>
+</div>

@@ -3,7 +3,11 @@ services:
     build: .
     ports:
       - '3000:4000'
-    command: mix phx.server
+    command: sh -c "mix ecto.create --quiet && mix ecto.migrate && mix run priv/repo/seeds.exs && mix phx.server"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "ai.local:${AI_HOST_IP:-192.168.0.252}"
+      - "nina.local:${NINA_HOST_IP:-192.168.0.253}"
     environment:
       MIX_ENV: dev
       PORT: 4000
@@ -12,15 +16,21 @@ services:
     volumes:
       - .:/app
     depends_on:
-      - db
+      db:
+        condition: service_healthy
   db:
-    image: postgres:18-alpine
+    image: kjsdhub/pgvector-pg17-ja
     environment:
       LANG: ja_JP.utf8
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     volumes:
-      - db_data:/var/lib/postgresql
+      - db_pg17_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
 
 volumes:
-  db_data:
+  db_pg17_data:

@@ -1,0 +1,613 @@
+<div class="drawer lg:drawer-open">
+  <input id="my-drawer" type="checkbox" class="drawer-toggle" />
+  <div class="drawer-content flex flex-col bg-base-100 min-h-screen">
+    <div class="navbar bg-base-100 border-b border-base-200 w-full sticky top-0 z-10">
+      <div class="flex-none lg:hidden">
+        <label for="my-drawer" aria-label="open sidebar" class="btn btn-square btn-ghost">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+            class="inline-block w-6 h-6 stroke-current"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M4 6h16M4 12h16M4 18h16"
+            />
+          </svg>
+        </label>
+      </div>
+      <div class="flex-1">
+        <span class="text-xl font-bold px-2">🧠 Cognitive Memories</span>
+      </div>
+      <div class="flex-none pr-2">
+        <button phx-click="new_memory" class="btn btn-primary btn-sm">
+          + New Memory
+        </button>
+      </div>
+    </div>
+
+    <main class="p-6 max-w-5xl mx-auto w-full space-y-6">
+      <.flash kind={:info} title="Success!" flash={@flash} />
+      <.flash kind={:error} title="Error!" flash={@flash} />
+      
+<!-- Scope Selector: Shared World vs Individual Kitts -->
+      <div class="flex flex-wrap gap-2 items-center bg-base-200 p-3 rounded-lg">
+        <button
+          type="button"
+          phx-click="select_scope"
+          phx-value-scope="world"
+          class={[
+            "btn btn-sm",
+            if(@scope == "world", do: "btn-primary", else: "btn-ghost bg-base-100")
+          ]}
+        >
+          🌍 Shared World (全Kitt共有)
+        </button>
+        <%= for kitt <- @kitts do %>
+          <button
+            type="button"
+            phx-click="select_scope"
+            phx-value-scope={kitt.id}
+            class={[
+              "btn btn-sm",
+              if(@scope == kitt.id, do: "btn-primary", else: "btn-ghost bg-base-100")
+            ]}
+          >
+            🤖 {kitt.name}
+          </button>
+        <% end %>
+      </div>
+      
+<!-- Selected Kitt Live Working Mind & Embodied Sensory Status -->
+      <%= if @selected_kitt do %>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="card bg-amber-50/70 border border-amber-200 shadow-sm">
+            <div class="card-body p-4">
+              <div class="flex items-center gap-2">
+                <span class="badge badge-warning badge-sm font-bold">WORKING MIND</span>
+                <span class="text-xs font-semibold text-amber-900">
+                  {@selected_kitt.name} のいま意識している文脈
+                </span>
+              </div>
+              <% wm_meta = (@working_mind_record && @working_mind_record.metadata) || %{} %>
+              <% wm_digest = wm_meta["rolling_digest"] || "" %>
+              <% wm_threads = wm_meta["active_threads"] || [] %>
+              <%= if wm_digest == "" and wm_threads == [] do %>
+                <p class="text-xs text-gray-500 mt-1">（まだ整理されたセッション文脈はありません）</p>
+              <% else %>
+                <%= if wm_digest != "" do %>
+                  <p class="text-sm text-gray-800 mt-1">{wm_digest}</p>
+                <% end %>
+                <%= if wm_threads != [] do %>
+                  <div class="flex flex-wrap gap-1 mt-2">
+                    <%= for t <- wm_threads do %>
+                      <span class="badge badge-outline badge-xs py-2">📌 {t}</span>
+                    <% end %>
+                  </div>
+                <% end %>
+              <% end %>
+            </div>
+          </div>
+
+          <div class="card bg-sky-50/70 border border-sky-200 shadow-sm">
+            <div class="card-body p-4">
+              <div class="flex items-center gap-2">
+                <span class="badge badge-info badge-sm font-bold">EMBODIED STATE</span>
+                <span class="text-xs font-semibold text-sky-900">直近の身体アクション・センサー状態</span>
+              </div>
+              <%= if is_nil(@sensory_state) do %>
+                <p class="text-xs text-gray-500 mt-1">（直近30分以内の身体テレメトリなし）</p>
+              <% else %>
+                <%= if @sensory_state[:last_action] do %>
+                  <p class="text-xs font-mono text-gray-800 mt-1">
+                    Action [{@sensory_state.last_action.status}]: {@sensory_state.last_action.code_summary}
+                  </p>
+                <% end %>
+                <%= if map_size(@sensory_state[:telemetry] || %{}) > 0 do %>
+                  <p class="text-xs font-mono text-sky-800 mt-1">
+                    Sensors: {inspect(@sensory_state.telemetry)}
+                  </p>
+                <% end %>
+              <% end %>
+            </div>
+          </div>
+        </div>
+      <% else %>
+        <div class="alert bg-base-200 text-sm py-3">
+          <span>
+            🌍 <strong>Shared World Memory</strong>：ここに登録された知識（特に Core ロック記憶）は、すべての Kitt の共通認識として共有されます。
+          </span>
+        </div>
+      <% end %>
+      
+<!-- Filters -->
+      <div class="bg-base-200 p-4 rounded-lg">
+        <form phx-change="filter_change" class="flex flex-wrap items-center gap-4">
+          <div class="flex items-center gap-2">
+            <span class="text-xs font-semibold">Tier:</span>
+            <select name="memory_tier" class="select select-bordered select-sm">
+              <option value="">All Tiers</option>
+              <option value="core" selected={@filter_tier == "core"}>Core (常駐ロック)</option>
+              <option value="social" selected={@filter_tier == "social"}>
+                Social (人・仲間Kitt)
+              </option>
+              <option value="skill" selected={@filter_tier == "skill"}>Skill (得意技・動作)</option>
+              <option value="episodic" selected={@filter_tier == "episodic"}>
+                Episodic (思い出)
+              </option>
+              <option value="semantic" selected={@filter_tier == "semantic"}>
+                Semantic (知識・環境)
+              </option>
+            </select>
+          </div>
+
+          <label class="label cursor-pointer gap-1.5 py-0">
+            <input
+              type="checkbox"
+              name="is_locked"
+              value="true"
+              checked={@filter_is_locked}
+              class="checkbox checkbox-sm checkbox-primary"
+            />
+            <span class="label-text text-xs font-semibold">Locked Only</span>
+          </label>
+
+          <label class="label cursor-pointer gap-1.5 py-0">
+            <input
+              type="checkbox"
+              name="show_archived"
+              value="true"
+              checked={@filter_show_archived}
+              class="checkbox checkbox-sm checkbox-secondary"
+            />
+            <span class="label-text text-xs">Show Superseded</span>
+          </label>
+
+          <div class="ml-auto text-xs font-bold text-gray-500">
+            {@total_entries} memories
+          </div>
+        </form>
+      </div>
+      
+<!-- Create / Edit Form -->
+      <%= if @editing_memory do %>
+        <div class="card bg-base-100 border border-primary shadow-lg">
+          <div class="card-body p-5">
+            <h2 class="card-title text-lg mb-2">
+              {if @editing_memory.id, do: "Edit Memory", else: "New Memory"}
+              <span class="badge badge-outline text-xs">
+                {if @scope == "world",
+                  do: "🌍 Shared World",
+                  else: "🤖 #{@selected_kitt && @selected_kitt.name}"}
+              </span>
+            </h2>
+
+            <.form
+              for={@form}
+              id="memory-form"
+              phx-submit="save"
+              phx-change="validate"
+              class="space-y-4"
+            >
+              <div>
+                <label class="label"><span class="label-text font-semibold">Content</span></label>
+                <textarea
+                  name="memory[content]"
+                  rows="3"
+                  class="textarea textarea-bordered w-full text-sm"
+                  placeholder="記憶する内容を入力..."
+                >{@form[:content].value}</textarea>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label class="label"><span class="label-text text-xs">Tier</span></label>
+                  <select
+                    name="memory[memory_tier]"
+                    class="select select-bordered select-sm w-full"
+                  >
+                    <option value="episodic" selected={@form[:memory_tier].value == "episodic"}>
+                      Episodic (思い出)
+                    </option>
+                    <option value="semantic" selected={@form[:memory_tier].value == "semantic"}>
+                      Semantic (知識)
+                    </option>
+                    <option value="social" selected={@form[:memory_tier].value == "social"}>
+                      Social (相手・仲間)
+                    </option>
+                    <option value="skill" selected={@form[:memory_tier].value == "skill"}>
+                      Skill (得意技)
+                    </option>
+                    <option value="core" selected={@form[:memory_tier].value == "core"}>
+                      Core (常駐)
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="label">
+                    <span class="label-text text-xs">Subject Name (任意)</span>
+                  </label>
+                  <input
+                    type="text"
+                    name="memory[subject_name]"
+                    value={@form[:subject_name].value}
+                    class="input input-bordered input-sm w-full"
+                    placeholder="例: たろう / KARR / 必殺スピン"
+                  />
+                </div>
+
+                <div>
+                  <label class="label">
+                    <span class="label-text text-xs">Subject Type</span>
+                  </label>
+                  <select
+                    name="memory[subject_type]"
+                    class="select select-bordered select-sm w-full"
+                  >
+                    <option value="" selected={@form[:subject_type].value in [nil, ""]}>-</option>
+                    <option value="human" selected={@form[:subject_type].value == "human"}>
+                      Human (人)
+                    </option>
+                    <option value="kitt" selected={@form[:subject_type].value == "kitt"}>
+                      Kitt (仲間ロボ)
+                    </option>
+                    <option value="skill" selected={@form[:subject_type].value == "skill"}>
+                      Skill (技名)
+                    </option>
+                    <option
+                      value="environment"
+                      selected={@form[:subject_type].value == "environment"}
+                    >
+                      Environment (環境)
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="label"><span class="label-text text-xs">Importance</span></label>
+                  <select
+                    name="memory[importance]"
+                    class="select select-bordered select-sm w-full"
+                  >
+                    <%= for lvl <- 5..1//-1 do %>
+                      <option
+                        value={lvl}
+                        selected={to_string(@form[:importance].value || 3) == to_string(lvl)}
+                      >
+                        {String.duplicate("★", lvl)} ({lvl})
+                      </option>
+                    <% end %>
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="label">
+                    <span class="label-text text-xs">Temporal Scope</span>
+                  </label>
+                  <select
+                    name="memory[temporal_scope]"
+                    class="select select-bordered select-sm w-full"
+                  >
+                    <option
+                      value="timeless"
+                      selected={(@form[:temporal_scope].value || "timeless") == "timeless"}
+                    >
+                      Timeless (普遍・長期)
+                    </option>
+                    <option
+                      value="situational"
+                      selected={@form[:temporal_scope].value == "situational"}
+                    >
+                      Situational (一時状況・世代交代対象)
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="label">
+                    <span class="label-text text-xs">MicroPython Code Hint (Skill用・任意)</span>
+                  </label>
+                  <input
+                    type="text"
+                    name="memory[code_hint]"
+                    value={@editing_code_hint}
+                    class="input input-bordered input-sm w-full font-mono"
+                    placeholder="mbot2.turn(372, 180)"
+                  />
+                </div>
+              </div>
+
+              <div class="form-control">
+                <label class="label cursor-pointer justify-start gap-3">
+                  <input type="hidden" name="memory[is_locked]" value="false" />
+                  <input
+                    type="checkbox"
+                    name="memory[is_locked]"
+                    value="true"
+                    checked={@form[:is_locked].value in [true, "true"]}
+                    class="checkbox checkbox-primary checkbox-sm"
+                  />
+                  <span class="label-text font-semibold text-primary text-sm">
+                    Core Memory (システムプロンプト常駐・聖域ロック)
+                  </span>
+                </label>
+              </div>
+
+              <div class="flex justify-end gap-2">
+                <button type="button" phx-click="cancel_edit" class="btn btn-ghost btn-sm">
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary btn-sm">
+                  {if @editing_memory.id, do: "Save Changes", else: "Create Memory"}
+                </button>
+              </div>
+            </.form>
+          </div>
+        </div>
+      <% end %>
+      
+<!-- Memory List -->
+      <div class="space-y-3">
+        <%= for memory <- @memories do %>
+          <div class={[
+            "card shadow-sm border-l-4",
+            cond do
+              not is_nil(memory.superseded_by_id) -> "bg-base-200/60 border-gray-400 opacity-75"
+              memory.is_locked -> "bg-primary/5 border-primary"
+              true -> "bg-base-100 border-base-300"
+            end
+          ]}>
+            <div class="card-body p-4">
+              <div class="flex justify-between items-start gap-4">
+                <div class="flex-1 space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <%= if memory.is_locked do %>
+                      <span class="badge badge-primary badge-sm font-bold">CORE</span>
+                    <% else %>
+                      <span class="badge badge-ghost badge-sm uppercase font-semibold">
+                        {memory.memory_tier}
+                      </span>
+                    <% end %>
+
+                    <%= if memory.subject_name do %>
+                      <span class="badge badge-outline badge-secondary badge-sm">
+                        {case memory.subject_type do
+                          "human" -> "👤 "
+                          "kitt" -> "🤖 "
+                          "skill" -> "⚡ "
+                          _ -> "🏷️ "
+                        end}{memory.subject_name}
+                      </span>
+                    <% end %>
+
+                    <%= if not is_nil(memory.superseded_by_id) do %>
+                      <span class="badge badge-warning badge-outline badge-sm">
+                        Superseded → #{memory.superseded_by_id}
+                      </span>
+                    <% end %>
+                  </div>
+
+                  <p class="text-base text-base-content whitespace-pre-wrap break-words">
+                    {memory.content}
+                  </p>
+
+                  <%= if memory.metadata && memory.metadata["code_hint"] do %>
+                    <pre class="bg-base-200 text-xs p-2 rounded font-mono overflow-x-auto mt-1">{memory.metadata["code_hint"]}</pre>
+                  <% end %>
+
+                  <div class="text-xs text-gray-500 flex flex-wrap items-center gap-2 pt-1">
+                    <span class="badge badge-xs badge-ghost">{memory.source}</span>
+                    <%= if memory.temporal_scope == "situational" do %>
+                      <span class="text-amber-600">当時の状況</span>
+                    <% end %>
+                    <span class="text-amber-500 font-semibold">
+                      {String.duplicate("★", memory.importance || 3)}
+                    </span>
+                    <%= if (memory.recall_count || 0) > 0 do %>
+                      <span>💭 ×{memory.recall_count}</span>
+                    <% end %>
+                    <span class="ml-auto font-mono">ID: {memory.id}</span>
+                  </div>
+                </div>
+
+                <div class="flex gap-1">
+                  <button
+                    type="button"
+                    phx-click="edit"
+                    phx-value-id={memory.id}
+                    class="btn btn-ghost btn-xs"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    phx-click="delete"
+                    phx-value-id={memory.id}
+                    data-confirm="Are you sure you want to delete this memory?"
+                    class="btn btn-ghost btn-xs text-error"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        <% end %>
+
+        <%= if @memories == [] do %>
+          <div class="text-center py-12 bg-base-200/40 rounded-lg border border-dashed border-base-300 text-gray-500 text-sm">
+            No memories found in this scope.
+          </div>
+        <% end %>
+      </div>
+      
+<!-- Pagination (Explicit assigns — zero @socket.assigns dependency!) -->
+      <div class="flex justify-center items-center gap-3 pt-4">
+        <%= if @page_number > 1 do %>
+          <.link
+            patch={
+              ~p"/kitt-web/memories?#{pagination_params(@page_number - 1, @scope, @filter_tier, @filter_is_locked, @filter_show_archived)}"
+            }
+            class="btn btn-outline btn-sm"
+          >
+            « Prev
+          </.link>
+        <% else %>
+          <button class="btn btn-outline btn-sm btn-disabled" disabled>« Prev</button>
+        <% end %>
+
+        <span class="text-xs font-mono text-gray-500">
+          Page {@page_number} of {@total_pages}
+        </span>
+
+        <%= if @page_number < @total_pages do %>
+          <.link
+            patch={
+              ~p"/kitt-web/memories?#{pagination_params(@page_number + 1, @scope, @filter_tier, @filter_is_locked, @filter_show_archived)}"
+            }
+            class="btn btn-outline btn-sm"
+          >
+            Next »
+          </.link>
+        <% else %>
+          <button class="btn btn-outline btn-sm btn-disabled" disabled>Next »</button>
+        <% end %>
+      </div>
+    </main>
+  </div>
+
+  <div class="drawer-side z-20">
+    <label for="my-drawer" aria-label="close sidebar" class="drawer-overlay"></label>
+    <ul class="menu p-4 w-80 min-h-full bg-base-200 text-base-content">
+      <li class="mb-4 text-lg font-bold px-4">KITT Agent</li>
+      <li>
+        <a href={~p"/kitt-web"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
+            />
+          </svg>
+          Dashboard
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/kitts"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
+            />
+          </svg>
+          KITTs
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/activities"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+            />
+          </svg>
+          Activities
+        </a>
+      </li>
+      <li>
+        <a class="active" href={~p"/kitt-web/memories"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"
+            />
+          </svg>
+          Memories
+        </a>
+      </li>
+      <li>
+        <a href={~p"/kitt-web/speakers"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"
+            />
+          </svg>
+          Speakers
+        </a>
+      </li>
+      <div class="divider"></div>
+      <li>
+        <a href={~p"/kitt-web/settings"}>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            class="h-5 w-5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+            />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+            />
+          </svg>
+          Settings
+        </a>
+      </li>
+      <li><a href="https://github.com/kjsd/kitt_agent" target="_blank">Documentation</a></li>
+    </ul>
+  </div>
+</div>

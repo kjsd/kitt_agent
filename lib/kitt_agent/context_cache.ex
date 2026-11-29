@@ -1,12 +1,12 @@
 defmodule KittAgent.ContextCache do
   @moduledoc """
   Lock-free ETS cache (`read_concurrency: true`) for per-Kitt hot turn data
-  (`Kitt` + `Biography` and latest `Memory` summary), plus `.local` mDNS IPv4
-  connection options and debounced turn pre-warming.
+  (`Kitt` + `Biography`, Shared World Core memories, and per-Kitt Core memories),
+  plus `.local` mDNS IPv4 connection options and debounced turn pre-warming.
   """
   use GenServer
 
-  alias KittAgent.{Kitts, Memories, Configs}
+  alias KittAgent.{Configs, Kitts, Memories}
   alias KittAgent.Datasets.Kitt
 
   @table :kitt_context_cache
@@ -50,8 +50,57 @@ defmodule KittAgent.ContextCache do
   def get_kitt(_), do: nil
 
   @doc """
-  Fetches the latest long-term memory text for `kitt` from ETS if fresh, otherwise queries Postgres.
-  Safely returns `""` for unsaved `%Kitt{id: nil}` structs in unit tests.
+  Fetches Shared World locked (`core`) memories (`kitt_id == nil`) from ETS.
+   bypassed automatically in `:test` SQL Sandbox unless explicitly cached.
+  """
+  def world_core_memories do
+    if sandbox_bypass?() do
+      safe_load(fn -> Memories.list_world_core_memories() end, [])
+    else
+      table = ensure_table()
+      now = System.monotonic_time(:millisecond)
+      key = :world_core_memories
+
+      case :ets.lookup(table, key) do
+        [{^key, list, expires_at}] when is_list(list) and expires_at > now ->
+          list
+
+        _ ->
+          list = safe_load(fn -> Memories.list_world_core_memories() end, [])
+          :ets.insert(table, {key, list, now + @ttl_ms})
+          list
+      end
+    end
+  end
+
+  @doc """
+  Fetches locked (`core`) memories belonging specifically to `kitt`.
+  Safely returns `[]` for unsaved `%Kitt{id: nil}` structs in unit tests.
+  """
+  def kitt_core_memories(%Kitt{id: id}) when is_binary(id) and id != "" do
+    if sandbox_bypass?() do
+      safe_load(fn -> Memories.list_kitt_core_memories(id) end, [])
+    else
+      table = ensure_table()
+      now = System.monotonic_time(:millisecond)
+      key = {:kitt_core_memories, id}
+
+      case :ets.lookup(table, key) do
+        [{^key, list, expires_at}] when is_list(list) and expires_at > now ->
+          list
+
+        _ ->
+          list = safe_load(fn -> Memories.list_kitt_core_memories(id) end, [])
+          :ets.insert(table, {key, list, now + @ttl_ms})
+          list
+      end
+    end
+  end
+
+  def kitt_core_memories(_), do: []
+
+  @doc """
+  Legacy helper: fetches the latest memory text for `kitt`.
   """
   def last_memory_content(%Kitt{id: id} = kitt) when is_binary(id) and id != "" do
     table = ensure_table()
@@ -72,7 +121,7 @@ defmodule KittAgent.ContextCache do
   def last_memory_content(_), do: ""
 
   @doc """
-  Invalidates cached Kitt profile (and associated memory entry if deleted).
+  Invalidates cached Kitt profile.
   """
   def invalidate_kitt(id) when is_binary(id) do
     if :ets.whereis(@table) != :undefined do
@@ -85,17 +134,29 @@ defmodule KittAgent.ContextCache do
   def invalidate_kitt(_), do: :ok
 
   @doc """
-  Invalidates cached long-term memory summary for `kitt_id`.
+  Invalidates cached memory entries for `kitt_id`.
   """
   def invalidate_memory(kitt_id) when is_binary(kitt_id) do
     if :ets.whereis(@table) != :undefined do
       :ets.delete(@table, {:memory, kitt_id})
+      :ets.delete(@table, {:kitt_core_memories, kitt_id})
     end
 
     :ok
   end
 
   def invalidate_memory(_), do: :ok
+
+  @doc """
+  Invalidates cached Shared World core memories.
+  """
+  def invalidate_world_memories do
+    if :ets.whereis(@table) != :undefined do
+      :ets.delete(@table, :world_core_memories)
+    end
+
+    :ok
+  end
 
   @doc """
   Clears all entries in the context cache.
@@ -130,8 +191,10 @@ defmodule KittAgent.ContextCache do
       Task.start(fn ->
         Process.put(:"$callers", callers)
 
+        _ = world_core_memories()
+
         if kitt = get_kitt(kitt_id) do
-          _ = last_memory_content(kitt)
+          _ = kitt_core_memories(kitt)
         end
 
         _ = Configs.get_config("api_url")
@@ -178,6 +241,12 @@ defmodule KittAgent.ContextCache do
 
   def lan_connect_options(_), do: []
 
+  defp sandbox_bypass? do
+    not is_nil(Process.get(:"$callers")) or
+      (Application.get_env(:kitt_agent, KittAgent.Repo)[:pool] == Ecto.Adapters.SQL.Sandbox and
+         not Application.get_env(:kitt_agent, :force_context_cache, false))
+  end
+
   defp ensure_table do
     case :ets.whereis(@table) do
       :undefined ->
@@ -198,7 +267,7 @@ defmodule KittAgent.ContextCache do
     rescue
       _ -> fallback
     catch
-      :exit, _ -> fallback
+      _, _ -> fallback
     end
   end
 end

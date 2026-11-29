@@ -37,10 +37,11 @@ defmodule KittAgentWeb.SystemActionController do
     |> json(%{status: "OK"})
   end
 
-  def complete(conn, %{"id" => kitt_id, "content_id" => content_id}) do
+  def complete(conn, %{"id" => kitt_id, "content_id" => content_id} = params) do
     with %Kitt{} = _ <- Kitts.get_kitt(kitt_id),
          %Content{} = c <- Events.get_content(content_id) do
       Events.content_completed(c)
+      KittAgent.MemoryMind.record_action_outcome(kitt_id, c, "completed", params)
       StageLogger.mbot_action_completed(c)
 
       conn
@@ -54,10 +55,11 @@ defmodule KittAgentWeb.SystemActionController do
     |> json(%{status: "OK"})
   end
 
-  def fail(conn, %{"id" => kitt_id, "content_id" => content_id}) do
+  def fail(conn, %{"id" => kitt_id, "content_id" => content_id} = params) do
     with %Kitt{} = _ <- Kitts.get_kitt(kitt_id),
          %Content{} = c <- Events.get_content(content_id) do
       Events.content_failed(c)
+      KittAgent.MemoryMind.record_action_outcome(kitt_id, c, "failed", params)
       StageLogger.mbot_action_failed(c)
 
       conn

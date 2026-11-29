@@ -3,9 +3,9 @@ defmodule KittAgentWeb.KittController do
   action_fallback KittAgentWeb.FallbackController
 
   alias KittAgent.Datasets.{Kitt, Content}
-  alias KittAgent.Kitts
+  alias KittAgent.{Kitts, Speakers}
   alias KittAgent.Talks.Queue
-  alias KittAgent.Voice.WhisperClient
+  alias KittAgent.Voice.{AcousticFeatures, WhisperClient}
 
   require Logger
 
@@ -33,13 +33,22 @@ defmodule KittAgentWeb.KittController do
     |> halt()
   end
 
-  def talk(conn, %{"id" => id, "text" => user_text}) do
+  def talk(conn, %{"id" => id, "text" => user_text} = params) do
+    opts =
+      []
+      |> maybe_put_opt(:speaker, params["speaker"])
+      |> maybe_put_opt(:speaker_type, params["speaker_type"])
+      |> maybe_put_opt(:speaker_kitt_id, params["speaker_kitt_id"])
+
     with %Kitt{} = kitt <- Kitts.get_cached_kitt(id),
-         {:ok, res} <- kitt |> KittAgent.talk(user_text) do
+         {:ok, res} <- kitt |> KittAgent.talk(user_text, opts) do
       conn
       |> json(res)
     end
   end
+
+  defp maybe_put_opt(opts, _key, val) when val in [nil, ""], do: opts
+  defp maybe_put_opt(opts, key, val), do: Keyword.put(opts, key, val)
 
   def talk_audio(conn, %{"id" => id} = params) do
     case Kitts.get_cached_kitt(id) do
@@ -73,8 +82,32 @@ defmodule KittAgentWeb.KittController do
           })
         else
           KittAgent.SystemActions.set_thinking(kitt.id, true)
+          callers = [self() | Process.get(:"$callers", [])]
 
-          case WhisperClient.transcribe(audio_source) do
+          obs_task =
+            Task.async(fn ->
+              Process.put(:"$callers", callers)
+              Speakers.observe_audio(audio_source)
+            end)
+
+          stt_result = WhisperClient.transcribe(audio_source)
+
+          audio_obs =
+            case Task.yield(obs_task, 250) do
+              {:ok, obs} ->
+                obs
+
+              _ ->
+                Task.shutdown(obs_task, :brutal_kill)
+
+                if is_binary(audio_source) do
+                  AcousticFeatures.analyze_binary(audio_source) |> Map.put(:voiceprint, nil)
+                else
+                  Speakers.empty_audio_obs()
+                end
+            end
+
+          case stt_result do
             {:ok, ""} ->
               KittAgent.SystemActions.set_thinking(kitt.id, false)
               Logger.debug("talk_audio: No speech detected in audio")
@@ -83,15 +116,30 @@ defmodule KittAgentWeb.KittController do
               |> json(%{status: "ignored", text: "", message: "No speech detected"})
 
             {:ok, user_text} ->
+              speaker_res =
+                Speakers.identify_and_learn(kitt, user_text, audio_obs,
+                  speaker: params["speaker"]
+                )
+
+              talk_opts =
+                [speaker_identified?: true]
+                |> maybe_put_opt(
+                  :speaker,
+                  params["speaker"] ||
+                    if(match?(%{confidence: :high}, speaker_res), do: speaker_res.name, else: nil)
+                )
+
               Logger.debug("talk_audio: Transcribed \"#{user_text}\", triggering talk...")
               KittAgent.Talks.broadcast_ws(kitt.id, %{type: "stt", text: user_text})
 
-              case KittAgent.talk(kitt, user_text) do
+              case KittAgent.talk(kitt, user_text, talk_opts) do
                 {:ok, %Content{} = content} ->
                   conn
                   |> json(%{
                     status: "ok",
                     text: user_text,
+                    speaker: speaker_res && speaker_res.name,
+                    speaker_confidence: speaker_res && speaker_res.confidence,
                     reply: content.message,
                     mood: content.mood,
                     action: content.action,

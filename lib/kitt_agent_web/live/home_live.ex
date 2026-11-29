@@ -32,7 +32,8 @@ defmodule KittAgentWeb.HomeLive do
 
   def mount(_params, _session, socket) do
     if connected?(socket), do: Events.subscribe()
-    [kitt | _] = kitts = Kitts.all_kitts()
+    kitts = Kitts.all_kitts()
+    kitt = List.first(kitts)
     {events, pa, pz, pl} = events_page(kitt, 1)
 
     socket
@@ -94,6 +95,10 @@ defmodule KittAgentWeb.HomeLive do
       end
 
     {:noreply, socket}
+  end
+
+  def handle_event("talk", _params, socket) do
+    {:noreply, put_flash(socket, :error, "No KITT registered yet. Please create one in KITTs.")}
   end
 
   def handle_event("kitt", %{"id" => id}, socket) do

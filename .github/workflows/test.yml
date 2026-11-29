@@ -53,7 +53,7 @@ jobs:
         otp: ['28.3']
     services:
       db:
-        image: postgres:18-alpine
+        image: kjsdhub/pgvector-pg17-ja
         env:
           LANG: ja_JP.utf8
           POSTGRES_USER: postgres

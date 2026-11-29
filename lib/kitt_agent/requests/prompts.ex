@@ -1,14 +1,38 @@
 defmodule KittAgent.Requests.Prompts do
-  alias KittAgent.Datasets.{Kitt, Event, Content}
-  alias KittAgent.{ContextCache, Events}
+  alias KittAgent.Datasets.{Content, Event, Kitt}
+  alias KittAgent.{ContextCache, Events, MemoryMind}
+  alias KittAgent.Memories.Recall
 
   require Content
 
   @mood_choices "happy|excited|playful|amused|lovely|neutral|sad|sigh|angry|irritated|pout|whisper|teasing|sassy|flirty|smug|sarcastic|assertive|sardonic|seductive|smirking|mocking|kindly|assisting|default"
+  @recent_uncompacted_code_tail 6
+  @max_old_code_chars 180
 
   defp head(%Kitt{biography: bio} = kitt) do
     personality = bio.personality |> String.replace("%%NAME%%", kitt.name)
-    memory = ContextCache.last_memory_content(kitt)
+    world_cores = ContextCache.world_core_memories()
+    kitt_cores = ContextCache.kitt_core_memories(kitt)
+
+    world_core_block =
+      case world_cores do
+        [] ->
+          ""
+
+        list ->
+          lines = Enum.map_join(list, "\n", &"- #{&1.content}")
+          "\n<world_shared_knowledge>\n#{lines}\n</world_shared_knowledge>\n"
+      end
+
+    kitt_core_block =
+      case kitt_cores do
+        [] ->
+          ""
+
+        list ->
+          lines = Enum.map_join(list, "\n", &"- #{&1.content}")
+          "\n<core_memory>\n#{lines}\n</core_memory>\n"
+      end
 
     """
     <character>
@@ -21,10 +45,7 @@ defmodule KittAgent.Requests.Prompts do
     <personality>
     #{personality}
     </personality>
-    </character>
-    <long-term-memory>
-    #{memory}
-    </long-term-memory>
+    </character>#{world_core_block}#{kitt_core_block}
 
     <available_actions_list>
     #Available Actions
@@ -71,7 +92,7 @@ defmodule KittAgent.Requests.Prompts do
                - In your spoken `"message"`, always state the natural target angle or rotation count (e.g., say "90度曲がります" or "5回転します", do NOT say "93度" or "1860度" out loud).
          - **Low-Level Continuous API (for sensor loops)**:
            - `mbot2.drive_speed(left_rpm, right_rpm)`: Continuous non-blocking motor control (`-200` to `200` RPM). Note that for forward movement, the right motor (2nd arg) must be NEGATIVE (e.g., `mbot2.drive_speed(120, -120)` for normal forward, `mbot2.drive_speed(200, -200)` for full-speed forward) because the left and right motors are mounted oppositely.
-         
+
       3. **External Sensors (connected via mBuild port)**:
        - **Ultrasonic Sensor 2**: Measures distance and controls built-in blue ambient LEDs. API: `mbuild.ultrasonic2`.
          - `mbuild.ultrasonic2.get(1)`: Returns distance to an obstacle in cm (`4` to `300` cm).
@@ -109,7 +130,7 @@ defmodule KittAgent.Requests.Prompts do
       - You can use standard MicroPython logic (loops, `if/else`, variables).
 
     Example parameter:
-      "mbot2.drive_speed(120, -120)\nwhile True:\n    if mbuild.ultrasonic2.get(1) < 15:\n        mbot2.drive_speed(0, 0)\n        cyberpi.console.println('Obstacle found')\n        break\n    time.sleep(0.1)"
+      "mbot2.drive_speed(120, -120)\\nwhile True:\\n    if mbuild.ultrasonic2.get(1) < 15:\\n        mbot2.drive_speed(0, 0)\\n        cyberpi.console.println('Obstacle found')\\n        break\\n    time.sleep(0.1)"
       </available_actions_list>
 
     <voice_performance>
@@ -132,18 +153,155 @@ defmodule KittAgent.Requests.Prompts do
     """
   end
 
-  defp tail(%Kitt{} = kitt) do
-    """
-    Reply as #{kitt.name} using ONLY the 2-part format (`[mood:<tag>] spoken #{kitt.lang} dialogue` -> `---META---` -> `{"action":"#{Content.action_talk()}|#{Content.action_system()}","parameter":"...","listener":"..."}`). Do NOT include inline bracket tags inside the spoken dialogue.
-    """
+  defp tail(%Kitt{} = kitt, %Event{} = last_ev) do
+    turn_ctx = build_dynamic_turn_context(kitt, last_ev)
+
+    directive =
+      "Reply as #{kitt.name} using ONLY the 2-part format (`[mood:<tag>] spoken #{kitt.lang} dialogue` -> `---META---` -> `{\"action\":\"#{Content.action_talk()}|#{Content.action_system()}\",\"parameter\":\"...\",\"listener\":\"...\"}`). Do NOT include inline bracket tags inside the spoken dialogue."
+
+    if turn_ctx == "" do
+      directive
+    else
+      turn_ctx <> "\n\n" <> directive
+    end
   end
 
-  defp get_main_model do
+  defp build_dynamic_turn_context(%Kitt{} = kitt, %Event{} = last_ev) do
+    raw_c = last_ev.content || %{}
+    user_msg = Map.get(raw_c, :message) || Map.get(raw_c, "message") || ""
+    explicit_speaker = Map.get(raw_c, :speaker) || Map.get(raw_c, "speaker")
+
+    explicit_speaker_kitt_id =
+      Map.get(raw_c, :speaker_kitt_id) || Map.get(raw_c, "speaker_kitt_id")
+
+    active_speaker_hint = MemoryMind.get_active_speaker(kitt)
+
+    effective_speaker =
+      cond do
+        is_binary(explicit_speaker) and explicit_speaker not in ["", "user"] -> explicit_speaker
+        is_map(active_speaker_hint) -> active_speaker_hint.name
+        true -> nil
+      end
+
+    effective_speaker_kitt_id =
+      explicit_speaker_kitt_id || (active_speaker_hint && active_speaker_hint.kitt_id)
+
+    sensory = MemoryMind.get_sensory_state(kitt)
+    working_mind = MemoryMind.get_working_mind(kitt)
+
+    recalled =
+      MemoryMind.get_recalled_memories_for_turn(
+        kitt,
+        user_msg,
+        speaker_name: effective_speaker,
+        speaker_kitt_id: effective_speaker_kitt_id
+      )
+
+    sections =
+      [
+        format_speaker_hint_section(explicit_speaker, active_speaker_hint),
+        format_sensory_section(sensory),
+        format_working_mind_section(working_mind),
+        format_recalled_section(recalled, kitt.timezone)
+      ]
+      |> Enum.reject(&(&1 == ""))
+
+    if sections == [] do
+      ""
+    else
+      "<turn_context>\n" <> Enum.join(sections, "\n\n") <> "\n</turn_context>"
+    end
+  end
+
+  defp format_speaker_hint_section(explicit_spk, _hint)
+       when is_binary(explicit_spk) and explicit_spk not in ["", "user"] do
+    "【🎙️ 現在の話し相手】: #{explicit_spk}"
+  end
+
+  defp format_speaker_hint_section(_explicit_spk, %{name: name, confidence: :medium}) do
+    "【🎙️ 話し相手ヒント】: 声や話し方の特徴が「#{name}」に似ています（確証がない場合は自然に確かめても構いません）。"
+  end
+
+  defp format_speaker_hint_section(_explicit_spk, %{name: name}) do
+    "【🎙️ 現在の話し相手】: #{name}"
+  end
+
+  defp format_speaker_hint_section(_, _), do: ""
+
+  defp format_sensory_section(nil), do: ""
+
+  defp format_sensory_section(%{last_action: last_act, telemetry: telemetry}) do
+    act_line =
+      case last_act do
+        %{status: "completed", code_summary: code} when is_binary(code) and code != "" ->
+          "直前の身体アクション: 成功 (`#{code}`)"
+
+        %{status: "failed", code_summary: code, detail: detail} ->
+          err_str = if is_binary(detail) and detail != "", do: " / 詳細: #{detail}", else: ""
+          "直前の身体アクション: 失敗 (`#{code}`#{err_str})"
+
+        _ ->
+          nil
+      end
+
+    tel_line =
+      if is_map(telemetry) and map_size(telemetry) > 0 do
+        pairs =
+          telemetry
+          |> Enum.map(fn {k, v} -> "#{k}: #{inspect(v)}" end)
+          |> Enum.join(", ")
+
+        "最新センサー計測値: #{pairs}"
+      else
+        nil
+      end
+
+    lines = Enum.reject([act_line, tel_line], &is_nil/1)
+
+    if lines == [] do
+      ""
+    else
+      "【🤖 身体・センサー状態 (Embodied State)】\n" <> Enum.join(lines, "\n")
+    end
+  end
+
+  defp format_working_mind_section(%{rolling_digest: digest, active_threads: threads}) do
+    clean_digest = String.trim(digest || "")
+    clean_threads = Enum.reject(threads || [], &(String.trim(&1) == ""))
+
+    parts =
+      [
+        if(clean_digest != "", do: "直近の会話の流れ: #{clean_digest}", else: nil),
+        if(clean_threads != [],
+          do: "意識している付箋:\n" <> Enum.map_join(clean_threads, "\n", &"  - #{&1}"),
+          else: nil
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    if parts == [] do
+      ""
+    else
+      "【🧠 いま意識している文脈 (Working Mind)】\n" <> Enum.join(parts, "\n")
+    end
+  end
+
+  defp format_working_mind_section(_), do: ""
+
+  defp format_recalled_section([], _tz), do: ""
+
+  defp format_recalled_section(memories, tz) when is_list(memories) do
+    now = DateTime.utc_now()
+    lines = Enum.map_join(memories, "\n", &Recall.format_memory_line(&1, tz, now))
+    "【💡 思い出した記憶・相手・得意技・ワールド知識】\n#{lines}"
+  end
+
+  def get_main_model do
     default = Application.get_env(:kitt_agent, :gemini_models)[:main]
     KittAgent.Configs.get_config("main_model", default)
   end
 
-  defp get_summary_model do
+  def get_summary_model do
     default = Application.get_env(:kitt_agent, :gemini_models)[:summary]
     KittAgent.Configs.get_config("summary_model", default)
   end
@@ -180,53 +338,71 @@ defmodule KittAgent.Requests.Prompts do
 
   def make(%Kitt{} = kitt, %Event{} = last_ev) do
     h = %{role: "system", content: head(kitt)}
-    t = %{role: "user", content: tail(kitt)}
+    t = %{role: "user", content: tail(kitt, last_ev)}
 
-    encode_event = fn %Event{role: role, content: raw_c} ->
-      c = Events.with_timestamp(raw_c, kitt)
-      msg = Map.get(c, :message) || ""
-      ts = Map.get(c, :timestamp)
-      ts_prefix = if ts, do: "[#{ts}] ", else: ""
+    history_events = Events.anchored_recents(kitt) ++ [last_ev]
+    total = length(history_events)
 
-      if role == "assistant" do
-        mood = Map.get(c, :mood) || "neutral"
-        action = Map.get(c, :action) || Content.action_talk()
-        parameter = Map.get(c, :parameter) || ""
-        listener = Map.get(c, :listener) || "user"
+    encoded_history =
+      history_events
+      |> Enum.with_index()
+      |> Enum.map(fn {%Event{role: role, content: raw_c}, idx} ->
+        c = Events.with_timestamp(raw_c, kitt)
+        msg = Map.get(c, :message) || ""
+        ts = Map.get(c, :timestamp)
+        ts_prefix = if ts, do: "[#{ts}] ", else: ""
 
-        meta_json =
-          Jason.encode!(%{
-            action: action,
-            parameter: parameter,
-            listener: listener
-          })
+        if role == "assistant" do
+          mood = Map.get(c, :mood) || "neutral"
+          action = Map.get(c, :action) || Content.action_talk()
+          raw_param = Map.get(c, :parameter) || ""
+          parameter = maybe_compact_old_code(raw_param, idx, total)
+          listener = Map.get(c, :listener) || "user"
 
-        %{role: "assistant", content: "[mood:#{mood}] #{msg}\n---META---\n#{meta_json}"}
-      else
-        %{role: role, content: "#{ts_prefix}#{msg}"}
-      end
-    end
+          meta_json =
+            Jason.encode!(%{
+              action: action,
+              parameter: parameter,
+              listener: listener
+            })
 
-    kitt
-    |> Events.anchored_recents()
-    |> then(&(&1 ++ [last_ev]))
-    |> Enum.map(encode_event)
-    |> then(&([h | &1] ++ [t]))
+          %{role: "assistant", content: "[mood:#{mood}] #{msg}\n---META---\n#{meta_json}"}
+        else
+          speaker_label = format_event_speaker_prefix(c)
+          %{role: role, content: "#{ts_prefix}#{speaker_label}#{msg}"}
+        end
+      end)
+
+    ([h | encoded_history] ++ [t])
     |> then(&(llm_opts(kitt, get_main_model()) |> Map.put(:messages, &1)))
   end
 
-  defp summary_system_prompt(%Kitt{name: name, lang: lang}) do
-    """
-    You are an expert summarizer for the AI character "#{name}".
-    Your task is to condense the provided conversation logs into a concise, narrative summary (Long-term Memory).
+  defp format_event_speaker_prefix(c) do
+    spk = Map.get(c, :speaker)
+    spk_type = Map.get(c, :speaker_type)
 
-    Guidelines:
-    1. Language: #{lang}.
-    2. Perspective: Write from an objective perspective focusing on "#{name}"'s experiences.
-    3. Focus: Key discussions, facts about the user, and "#{name}"'s emotional journey.
-    4. Length: Concise (around 3-5 sentences).
-    """
+    cond do
+      is_binary(spk) and spk not in ["", "user"] and spk_type == "kitt" ->
+        "[#{spk} (Kitt)] "
+
+      is_binary(spk) and spk not in ["", "user"] ->
+        "[#{spk}] "
+
+      true ->
+        ""
+    end
   end
+
+  defp maybe_compact_old_code(param, idx, total) when is_binary(param) do
+    if idx < total - @recent_uncompacted_code_tail and String.length(param) > @max_old_code_chars do
+      (param |> String.replace(~r/\s+/u, " ") |> String.slice(0, @max_old_code_chars)) <>
+        " # ...(compacted)"
+    else
+      param
+    end
+  end
+
+  defp maybe_compact_old_code(param, _idx, _total), do: param || ""
 
   def summary(%Kitt{} = kitt, events) when is_list(events) do
     memory = ContextCache.last_memory_content(kitt)
@@ -239,9 +415,14 @@ defmodule KittAgent.Requests.Prompts do
       )
       |> Enum.join("\n")
 
+    sys_prompt = """
+    You are an expert summarizer for the AI character "#{kitt.name}".
+    Condense the conversation logs into a concise summary in #{kitt.lang} from "#{kitt.name}"'s subjective perspective.
+    """
+
     messages = [
-      %{role: "system", content: summary_system_prompt(kitt)},
-      %{role: "user", content: "Middle term memory:\n" <> memory},
+      %{role: "system", content: sys_prompt},
+      %{role: "user", content: "Previous context:\n" <> memory},
       %{role: "user", content: "Conversation Log:\n" <> conversation_text}
     ]
 

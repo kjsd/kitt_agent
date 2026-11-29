@@ -11,6 +11,7 @@ defmodule KittAgent.Application do
       KittAgentWeb.Telemetry,
       KittAgent.Repo,
       KittAgent.ContextCache,
+      KittAgent.MemoryMind,
       {DNSCluster, query: Application.get_env(:kitt_agent, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: KittAgent.PubSub},
       KittAgent.TTS,
