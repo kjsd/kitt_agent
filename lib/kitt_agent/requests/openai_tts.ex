@@ -38,7 +38,11 @@ defmodule KittAgent.Requests.OpenAITTS do
       if TurnBarrier.aborted?(barrier) do
         {:error, :cancelled}
       else
-        chunks = prepare_chunks(content.message || "")
+        full_msg = content.message || ""
+        est_total_ms = max(6_000, String.length(full_msg) * 200)
+        KittAgent.Speakers.record_kitt_tts_utterance(kitt.id, full_msg, est_total_ms)
+
+        chunks = prepare_chunks(full_msg)
         model = openai_tts_model()
         is_system_action = content.action == Content.action_system()
 
@@ -283,6 +287,16 @@ defmodule KittAgent.Requests.OpenAITTS do
 
   def prefetch_chunks_async(%Kitt{} = kitt, mood, chunks, speech_opts)
       when is_binary(mood) and is_list(chunks) and chunks != [] do
+    Enum.each(chunks, fn chunk ->
+      if is_binary(chunk) do
+        KittAgent.Speakers.record_kitt_tts_utterance(
+          kitt.id,
+          chunk,
+          max(6_000, String.length(chunk) * 200)
+        )
+      end
+    end)
+
     table = ensure_prefetch_table()
     now = System.monotonic_time(:millisecond)
     mood_key = normalize_mood_key(mood)

@@ -106,6 +106,10 @@ defmodule KittAgent.Voice.TurnBarrier do
   def on_subchunk_zero(barrier, kitt_id, mood, chunk_idx, chunk_text, v2_connected?) do
     est_dur = estimate_speech_duration_sec(chunk_text)
 
+    if is_binary(kitt_id) and is_binary(chunk_text) do
+      KittAgent.Speakers.record_kitt_tts_utterance(kitt_id, chunk_text, round(est_dur * 1000))
+    end
+
     case barrier do
       nil ->
         SystemActions.set_thinking(kitt_id, false)
