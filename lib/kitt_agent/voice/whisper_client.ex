@@ -10,25 +10,57 @@ defmodule KittAgent.Voice.WhisperClient do
   import Bitwise
   require Logger
   alias KittAgent.{ContextCache, StageLogger}
+  alias KittAgent.Voice.AcousticFeatures
 
   @default_url "http://nina.local:8000/v1/audio/transcriptions"
   @default_model "deepdml/faster-whisper-large-v3-turbo-ct2"
   @default_lang "ja"
   @min_compressed_bytes 512
 
-  @common_hallucinations [
+  # 100% non-conversational video outro / closed-caption credit signatures
+  @hard_hallucinations [
     "ご視聴ありがとうございました",
-    "チャンネル登録",
-    "高評価",
-    "字幕",
-    "おやすみなさい",
-    "ご覧いただき",
+    "ご視聴いただきありがとうございました",
+    "ご覧いただきありがとうございました",
+    "ご清聴ありがとうございました",
     "最後までご視聴",
+    "チャンネル登録よろしく",
+    "チャンネル登録と高評価",
+    "チャンネル登録お願い",
+    "高評価とチャンネル登録",
+    "次の動画でお会いしましょう",
+    "次回の動画でお会いしましょう",
+    "また来週のビデオをお楽しみに",
+    "サブタイトル & コメント",
     "Thank you for watching",
+    "Thanks for watching",
     "Subtitles by",
     "Translated by",
+    "Transcribed by",
     "Amara.org"
   ]
+
+  # Standalone polite phrases frequently hallucinated by faster-whisper on room/desk noises,
+  # yet preserved whenever genuinely spoken with real vocal-cord phonation & Whisper confidence.
+  @suspect_standalone_phrases MapSet.new([
+                                "ありがとうございました",
+                                "どうもありがとうございました",
+                                "誠にありがとうございました",
+                                "大変ありがとうございました",
+                                "ありがとうございます",
+                                "おやすみなさい",
+                                "ごちそうさまでした",
+                                "お疲れ様でした",
+                                "おつかれさまでした",
+                                "失礼いたします",
+                                "失礼しました",
+                                "よろしくお願いします",
+                                "よろしくお願いいたします",
+                                "ではまた",
+                                "それではまた"
+                              ])
+
+  @bracketed_caption_only_regex ~r/\A(?:\s*(?:【[^】]*】|\[[^\]]*\]|（[^）]*）|\([^\)]*\))\s*)+\z/u
 
   # Single-syllable breath/lip noises (while keeping real short words like "うん", "はい", "右", "何")
   @isolated_breath_noise_regex ~r/^(?:ん+|あ+っ?|え+っ?|う+っ?|お+っ?|っ+|ふ+ぅ?|は+ぁ?|へ+ぇ?|ほ+ぉ?)$/u
@@ -138,6 +170,7 @@ defmodule KittAgent.Voice.WhisperClient do
         ] ++ connect_opts_unless_plug(target_url, req_opts)
 
       StageLogger.stt_started()
+      acoustics = AcousticFeatures.analyze_binary(audio_binary)
 
       Logger.debug(
         "🎤 STT Request to #{target_url} (model: #{target_model}, bytes: #{byte_size(audio_binary)})"
@@ -146,8 +179,8 @@ defmodule KittAgent.Voice.WhisperClient do
       case Req.post(target_url, Keyword.merge(base_req_opts, req_opts)) do
         {:ok, %{status: 200, body: resp_body}} when is_map(resp_body) ->
           raw_text = resp_body["text"] || ""
-          confident_text = extract_confident_text(resp_body)
-          clean_text = filter_hallucination(confident_text)
+          confident_text = extract_confident_text(resp_body, acoustics)
+          clean_text = filter_hallucination(confident_text, acoustics)
 
           Logger.debug("🎤 STT Result: \"#{raw_text}\" -> Confident/Filtered: \"#{clean_text}\"")
 
@@ -400,30 +433,35 @@ defmodule KittAgent.Voice.WhisperClient do
 
   @doc """
   Filters `verbose_json` Whisper segments using acoustic confidence metrics
-  (`no_speech_prob`, `avg_logprob`, `compression_ratio`, and 30-second Mel-pad jump detection).
+  (`no_speech_prob`, `avg_logprob`, `compression_ratio`, and 30-second Mel-pad jump detection),
+  tightening thresholds for standalone high-risk hallucination phrases (e.g. `"ありがとうございました"`).
   Falls back gracefully to `body["text"]` when segment metadata is absent.
   """
-  def extract_confident_text(%{"segments" => segments} = body) when is_list(segments) do
+  def extract_confident_text(body, acoustics \\ nil)
+
+  def extract_confident_text(%{"segments" => segments} = body, _acoustics) when is_list(segments) do
     if segments == [] do
       ""
     else
       audio_duration = body["duration"]
+      whole_suspect? = suspect_hallucination_phrase?(to_string(body["text"] || ""))
 
       segments
-      |> Enum.filter(&confident_segment?(&1, audio_duration))
+      |> Enum.filter(&confident_segment?(&1, audio_duration, whole_suspect?))
       |> Enum.map(fn seg -> String.trim(to_string(seg["text"] || "")) end)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join(" ")
     end
   end
 
-  def extract_confident_text(%{"text" => text}) when is_binary(text), do: text
-  def extract_confident_text(_), do: ""
+  def extract_confident_text(%{"text" => text}, _acoustics) when is_binary(text), do: text
+  def extract_confident_text(_, _acoustics), do: ""
 
-  defp confident_segment?(seg, audio_duration) when is_map(seg) do
+  defp confident_segment?(seg, audio_duration, whole_suspect?) when is_map(seg) do
     text = String.trim(to_string(seg["text"] || ""))
-    core = String.replace(text, ~r/[\p{P}\p{S}\s、。．？！…ー〜～・♪♫]/u, "")
+    core = strip_non_speech_marks(text)
     char_len = String.length(core)
+    suspect? = whole_suspect? or suspect_hallucination_phrase?(text)
 
     no_speech_prob = to_float(seg["no_speech_prob"], 0.0)
     avg_logprob = to_float(seg["avg_logprob"], -0.2)
@@ -434,8 +472,19 @@ defmodule KittAgent.Voice.WhisperClient do
       is_number(audio_duration) and audio_duration > 0.0 and audio_duration < 10.0 and
         seg_end > audio_duration + 3.0 and seg_end >= 25.0
 
-    min_logprob = if char_len <= 4, do: -0.60, else: -0.90
-    max_no_speech = if char_len <= 4, do: 0.35, else: 0.60
+    min_logprob =
+      cond do
+        suspect? -> -0.52
+        char_len <= 4 -> -0.60
+        true -> -0.90
+      end
+
+    max_no_speech =
+      cond do
+        suspect? -> 0.25
+        char_len <= 4 -> 0.35
+        true -> 0.60
+      end
 
     valid? =
       char_len > 0 and
@@ -446,45 +495,99 @@ defmodule KittAgent.Voice.WhisperClient do
 
     unless valid? do
       Logger.debug(
-        "🚫 STT Segment rejected: \"#{text}\" (avg_logprob=#{Float.round(avg_logprob, 2)}, no_speech=#{Float.round(no_speech_prob, 2)}, end=#{Float.round(seg_end, 1)}s)"
+        "🚫 STT Segment rejected: \"#{text}\" (avg_logprob=#{Float.round(avg_logprob, 2)}, no_speech=#{Float.round(no_speech_prob, 2)}, suspect=#{suspect?}, end=#{Float.round(seg_end, 1)}s)"
       )
     end
 
     valid?
   end
 
-  defp confident_segment?(_, _), do: false
+  defp confident_segment?(_, _, _), do: false
 
   defp to_float(v, _default) when is_float(v), do: v
   defp to_float(v, _default) when is_integer(v), do: v * 1.0
   defp to_float(_, default), do: default
 
   @doc """
-  Filters Whisper subtitle/outro hallucinations, punctuation-only strings, and isolated
-  single-syllable breath noises while preserving short commands (`"右！"`, `"止まれ"`, `"うん！"`).
+  Filters unambiguous subtitle/outro signatures, closed-caption tags, isolated single-syllable
+  breath noises, AND acoustically unvoiced phantom hallucinations while preserving short commands
+  (`"右！"`, `"止まれ"`, `"うん！"`) and genuine spoken polite phrases (`"ありがとうございました"`, `"おやすみなさい"`).
   """
-  def filter_hallucination(nil), do: ""
+  def filter_hallucination(text, acoustics \\ nil)
+  def filter_hallucination(nil, _acoustics), do: ""
 
-  def filter_hallucination(text) when is_binary(text) do
+  def filter_hallucination(text, acoustics) when is_binary(text) do
     trimmed = String.trim(text)
 
     if trimmed == "" do
       ""
     else
-      core = String.replace(trimmed, ~r/[\p{P}\p{S}\s、。．？！…ー〜～・♪♫]/u, "")
+      core = strip_non_speech_marks(trimmed)
 
-      is_hallucination =
-        Enum.any?(@common_hallucinations, fn h -> String.contains?(trimmed, h) end)
+      is_hard_hallucination =
+        Enum.any?(@hard_hallucinations, fn h -> String.contains?(trimmed, h) end) or
+          Regex.match?(@bracketed_caption_only_regex, trimmed)
 
       is_garbage = core == "" or Regex.match?(@isolated_breath_noise_regex, core)
+      is_unvoiced_phantom = not acoustically_plausible_speech?(trimmed, core, acoustics)
 
-      if is_hallucination or is_garbage do
-        Logger.debug("🚫 STT Hallucination/Garbage filtered: [#{trimmed}]")
-        ""
-      else
-        trimmed
+      cond do
+        is_hard_hallucination or is_garbage ->
+          Logger.debug("🚫 STT Hallucination/Garbage filtered: [#{trimmed}]")
+          ""
+
+        is_unvoiced_phantom ->
+          Logger.info(
+            "🚫 STT Acoustic Guard rejected unvoiced noise hallucination: [#{trimmed}] " <>
+              "(voiced_ms=#{inspect(acoustics && acoustics[:voiced_duration_ms])}, " <>
+              "pitch=#{inspect(acoustics && acoustics[:pitch_hz_mean])})"
+          )
+
+          ""
+
+        true ->
+          trimmed
       end
     end
+  end
+
+  def suspect_hallucination_phrase?(text) when is_binary(text) do
+    clauses =
+      text
+      |> String.replace(~r/(?:【[^】]*】|\[[^\]]*\]|（[^）]*）|\([^\)]*\))/u, " ")
+      |> String.split(~r/[\s、，,。．？！!\?…・]+/u, trim: true)
+      |> Enum.map(&strip_non_speech_marks/1)
+      |> Enum.reject(&(&1 == ""))
+
+    clauses != [] and
+      Enum.all?(clauses, &MapSet.member?(@suspect_standalone_phrases, &1))
+  end
+
+  def suspect_hallucination_phrase?(_), do: false
+
+  defp acoustically_plausible_speech?(trimmed, core, %{valid_pcm?: true} = acoustics) do
+    char_len = String.length(core)
+    voiced_ms = acoustics[:voiced_duration_ms] || 0
+    total_ms = acoustics[:total_duration_ms] || 0
+    pitch = acoustics[:pitch_hz_mean]
+
+    cond do
+      suspect_hallucination_phrase?(trimmed) ->
+        min_voiced = if char_len >= 16, do: 500, else: 210
+        voiced_ms >= min_voiced and not is_nil(pitch)
+
+      char_len >= 5 and total_ms >= 400 and voiced_ms < 75 and is_nil(pitch) ->
+        false
+
+      true ->
+        true
+    end
+  end
+
+  defp acoustically_plausible_speech?(_trimmed, _core, _acoustics), do: true
+
+  defp strip_non_speech_marks(text) when is_binary(text) do
+    String.replace(text, ~r/[\p{P}\p{S}\s、。．？！…ー〜～・♪♫]/u, "")
   end
 
   @doc """

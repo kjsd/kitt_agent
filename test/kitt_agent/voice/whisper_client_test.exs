@@ -180,5 +180,53 @@ defmodule KittAgent.Voice.WhisperClientTest do
                  req_options: [plug: plug]
                )
     end
+
+    test "blocks unvoiced noise hallucinations ('ありがとうございました') while keeping genuine voiced polite speech" do
+      alias KittAgent.Voice.AcousticFeatures
+
+      # 1. Real voiced child/adult speech (~240Hz fundamental, 650ms) -> passes!
+      voiced_samples =
+        for n <- 0..(div(16_000 * 650, 1000) - 1) do
+          t = n / 16_000
+          round((0.75 * :math.sin(2 * :math.pi() * 240.0 * t) + 0.25 * :math.sin(2 * :math.pi() * 480.0 * t)) * 9_000)
+        end
+
+      human_acoustics = AcousticFeatures.analyze_binary(build_pcm16_wav(voiced_samples))
+      assert human_acoustics.voiced_duration_ms >= 500
+      assert WhisperClient.filter_hallucination("ありがとうございました", human_acoustics) == "ありがとうございました"
+      assert WhisperClient.filter_hallucination("おやすみなさい", human_acoustics) == "おやすみなさい"
+
+      # 2. Unvoiced desk friction / motor noise (0ms vocal-cord pitch) -> rejected!
+      noise_samples =
+        for n <- 0..(div(16_000 * 800, 1000) - 1) do
+          sign = if rem(n, 2) == 0, do: 1, else: -1
+          sign * (rem(n * 73 + 19, 900) + 300)
+        end
+
+      noise_acoustics = AcousticFeatures.analyze_binary(build_pcm16_wav(noise_samples))
+      assert noise_acoustics.voiced_duration_ms == 0
+      assert WhisperClient.filter_hallucination("ありがとうございました", noise_acoustics) == ""
+      assert WhisperClient.filter_hallucination("おやすみなさい。", noise_acoustics) == ""
+      assert WhisperClient.filter_hallucination("本日は晴天なり", noise_acoustics) == ""
+
+      # 3. Weak-confidence standalone "ありがとうございました" rejected, while normal child sentence passes
+      weak_thanks = %{
+        "duration" => 1.2,
+        "text" => "ありがとうございました",
+        "segments" => [
+          %{
+            "text" => "ありがとうございました",
+            "start" => 0.0,
+            "end" => 1.1,
+            "avg_logprob" => -0.68,
+            "no_speech_prob" => 0.30,
+            "compression_ratio" => 1.1
+          }
+        ]
+      }
+
+      assert WhisperClient.extract_confident_text(weak_thanks) == ""
+      assert WhisperClient.filter_hallucination("【拍手】") == ""
+    end
   end
 end

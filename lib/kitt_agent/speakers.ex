@@ -31,6 +31,11 @@ defmodule KittAgent.Speakers do
   @medium_voiceprint_threshold 0.57
   @auto_adapt_similarity 0.78
   @max_style_markers 12
+  @tts_history_table :kitt_speakers_tts_history
+  @tts_echo_grace_ms 5_000
+  @playback_active_max_ms 90_000
+  @tts_history_retention_ms 180_000
+  @trigram_containment_threshold 0.48
 
   # Words that follow "僕は〜" / "俺は〜" / "〜だよ" that are states/predicates, NOT person names!
   @non_name_predicates MapSet.new([
@@ -224,6 +229,283 @@ defmodule KittAgent.Speakers do
     score_a = if(is_list(a[:voiceprint]), do: 100_000, else: 0) + (a[:voiced_duration_ms] || 0)
     score_b = if(is_list(b[:voiceprint]), do: 100_000, else: 0) + (b[:voiced_duration_ms] || 0)
     if score_b >= score_a, do: b, else: a
+  end
+
+  # --- Per-Kitt Full-Duplex Speaker Self-Echo Guard (Voice-Reference Agnostic!) ---
+
+  @doc """
+  Records a TTS sentence or full message spoken by `kitt_id` in chronological order.
+  Works identically regardless of which reference voice `kitt_id` uses (or even if switched live).
+  """
+  def record_kitt_tts_utterance(
+        kitt_id,
+        text,
+        duration_ms \\ 6_000,
+        now_ms \\ System.monotonic_time(:millisecond)
+      )
+      when is_binary(kitt_id) and is_binary(text) do
+    norm = normalize_speech_for_echo(text)
+
+    if String.length(norm) >= 2 do
+      table = ensure_tts_history_table()
+      prune_stale_tts_utterances(table, now_ms)
+      dur = if is_integer(duration_ms) and duration_ms > 0, do: duration_ms, else: 6_000
+      expires_at = now_ms + dur + @tts_echo_grace_ms
+      seq = System.unique_integer([:positive, :monotonic])
+      :ets.insert(table, {{:utterance, kitt_id, seq}, seq, now_ms, expires_at, norm})
+    end
+
+    :ok
+  end
+
+  @doc """
+  Tracks real-time client playback state (`playing? == true | false`) reported by `kitt_talker`,
+  preventing fast GPU synthesis from expiring TTS echo history while the phone is still speaking
+  a 20-30s monologue!
+  """
+  def mark_kitt_playback_state(
+        kitt_id,
+        playing?,
+        now_ms \\ System.monotonic_time(:millisecond)
+      )
+      when is_binary(kitt_id) and is_boolean(playing?) do
+    table = ensure_tts_history_table()
+    :ets.insert(table, {{:playback, kitt_id}, playing?, now_ms})
+    :ok
+  end
+
+  def clear_recent_tts_utterances(kitt_id \\ :all) do
+    table = ensure_tts_history_table()
+
+    case kitt_id do
+      :all ->
+        :ets.delete_all_objects(table)
+
+      id when is_binary(id) ->
+        :ets.foldl(
+          fn {key, _a, _b, _c, _d}, acc ->
+               case key do
+                 {:utterance, ^id, _} -> :ets.delete(table, key)
+                 _ -> :ok
+               end
+
+               acc
+
+             {{:playback, ^id} = key, _p, _t}, acc ->
+               :ets.delete(table, key)
+               acc
+
+             _, acc ->
+               acc
+          end,
+          :ok,
+          table
+        )
+    end
+
+    :ok
+  end
+
+  @doc """
+  Returns `true` ONLY when an incoming microphone segment matches `kitt_id`'s own TTS speech.
+
+  Uses chronological corpus concatenation + character 3-gram containment ratio (`>= 0.48`)
+  so multi-sentence echoes with skipped clauses or minor Whisper typos (e.g. `"ユニーク"` -> `"クリック"`)
+  are 100% caught even 25 seconds into a long monologue, while emergency commands (`"止まれ！"`)
+  and genuine human speech pass through cleanly.
+  """
+  def self_echo_turn?(kitt_id, transcript_text, _audio_obs \\ nil, opts \\ [])
+      when is_binary(kitt_id) do
+    now_ms = Keyword.get_lazy(opts, :now_ms, fn -> System.monotonic_time(:millisecond) end)
+    client_speaker_flag? = Keyword.get(opts, :speaker_active, false) == true
+    playback_recent? = kitt_playback_recently_active?(kitt_id, now_ms)
+    norm_in = normalize_speech_for_echo(transcript_text || "")
+
+    # When the client speaker is actively playing (or finished within 5s reverb/STT window),
+    # retain the full recent speech history of this Kitt regardless of how fast GPU synthesis finished!
+    include_all_recent? = client_speaker_flag? or playback_recent?
+    active_tts_norms = recent_active_tts_norms(kitt_id, now_ms, include_all_recent?)
+    speaker_active? = include_all_recent? or active_tts_norms != []
+
+    if not speaker_active? or String.length(norm_in) < 2 or active_tts_norms == [] do
+      false
+    else
+      emergency? = KittAgent.Voice.TurnCoalescer.immediate_command?(transcript_text || "")
+      echo_matches_corpus?(norm_in, active_tts_norms, emergency?)
+    end
+  end
+
+  @doc false
+  def normalize_speech_for_echo(text) when is_binary(text) do
+    text
+    |> String.replace(~r/\[[^\]]*\]/u, "")
+    |> String.replace(~r/\*[^*]*\*/u, "")
+    |> String.replace(~r/[\p{P}\p{S}\s、。．・…ー〜～！？!\?,，「」『』（）\(\)]/u, "")
+    |> katakana_to_hiragana()
+    |> String.downcase()
+  end
+
+  def normalize_speech_for_echo(_), do: ""
+
+  defp katakana_to_hiragana(str) do
+    for <<cp::utf8 <- str>>, into: "" do
+      if cp >= 0x30A1 and cp <= 0x30F6 do
+        <<(cp - 0x60)::utf8>>
+      else
+        <<cp::utf8>>
+      end
+    end
+  end
+
+  defp echo_matches_corpus?(norm_in, active_norms, emergency?) do
+    in_len = String.length(norm_in)
+    corpus = Enum.join(active_norms, "")
+
+    cond do
+      # Never swallow emergency stop commands ("止まれ！", "ストップ！", "待って！") via partial substring!
+      emergency? ->
+        Enum.any?(active_norms, &(&1 == norm_in))
+
+      in_len in 2..3 ->
+        Enum.any?(active_norms, &(&1 == norm_in))
+
+      String.contains?(corpus, norm_in) ->
+        true
+
+      Enum.any?(active_norms, fn tts_norm ->
+        String.length(tts_norm) >= 5 and String.contains?(norm_in, tts_norm)
+      end) ->
+        true
+
+      in_len >= 6 and String.length(corpus) >= 4 ->
+        trigram_containment(norm_in, corpus) >= @trigram_containment_threshold
+
+      in_len in 4..5 ->
+        Enum.any?(active_norms, fn tts_norm ->
+          String.length(tts_norm) >= 4 and bigram_dice(norm_in, tts_norm) >= 0.65
+        end)
+
+      true ->
+        false
+    end
+  end
+
+  defp trigram_containment(norm_in, corpus) do
+    chars = String.graphemes(norm_in)
+
+    if length(chars) < 3 do
+      0.0
+    else
+      trigrams =
+        chars
+        |> Enum.chunk_every(3, 1, :discard)
+        |> Enum.map(&Enum.join/1)
+
+      total = length(trigrams)
+      hits = Enum.count(trigrams, &String.contains?(corpus, &1))
+      hits / total
+    end
+  end
+
+  defp bigram_dice(a, b) do
+    bg_a = char_bigrams(a)
+    bg_b = char_bigrams(b)
+    total = MapSet.size(bg_a) + MapSet.size(bg_b)
+    if total == 0, do: 0.0, else: 2.0 * MapSet.size(MapSet.intersection(bg_a, bg_b)) / total
+  end
+
+  defp char_bigrams(str) do
+    chars = String.graphemes(str)
+
+    case chars do
+      [_] ->
+        MapSet.new(chars)
+
+      _ ->
+        chars
+        |> Enum.chunk_every(2, 1, :discard)
+        |> Enum.map(&Enum.join/1)
+        |> MapSet.new()
+    end
+  end
+
+  defp ensure_tts_history_table do
+    case :ets.whereis(@tts_history_table) do
+      :undefined ->
+        heir_pid = :erlang.whereis(:init)
+
+        opts =
+          [:named_table, :public, :set, {:read_concurrency, true}] ++
+            if(is_pid(heir_pid), do: [{:heir, heir_pid, :none}], else: [])
+
+        try do
+          :ets.new(@tts_history_table, opts)
+        rescue
+          ArgumentError -> @tts_history_table
+        end
+
+      _ref ->
+        @tts_history_table
+    end
+  end
+
+  defp prune_stale_tts_utterances(table, now_ms) do
+    cutoff = now_ms - @tts_history_retention_ms
+
+    :ets.foldl(
+      fn
+        {{:utterance, _, _} = key, _seq, started_at, _exp, _norm}, acc ->
+          if started_at < cutoff, do: :ets.delete(table, key)
+          acc
+
+        _, acc ->
+          acc
+      end,
+      :ok,
+      table
+    )
+  end
+
+  defp kitt_playback_recently_active?(kitt_id, now_ms) do
+    table = ensure_tts_history_table()
+
+    case :ets.lookup(table, {:playback, kitt_id}) do
+      [{{:playback, ^kitt_id}, true, updated_at}] ->
+        now_ms - updated_at <= @playback_active_max_ms
+
+      [{{:playback, ^kitt_id}, false, ended_at}] ->
+        now_ms - ended_at <= @tts_echo_grace_ms
+
+      _ ->
+        false
+    end
+  end
+
+  defp recent_active_tts_norms(kitt_id, now_ms, include_all_recent?) do
+    table = ensure_tts_history_table()
+    recent_cutoff = now_ms - @tts_history_retention_ms
+
+    :ets.foldl(
+      fn
+        {{:utterance, ^kitt_id, _}, seq, started_at, expires_at, norm}, acc ->
+          keep? =
+            if include_all_recent? do
+              started_at >= recent_cutoff and now_ms >= started_at - 200
+            else
+              now_ms >= started_at - 200 and now_ms <= expires_at
+            end
+
+          if keep?, do: [{seq, norm} | acc], else: acc
+
+        _, acc ->
+          acc
+      end,
+      [],
+      table
+    )
+    |> Enum.sort_by(&elem(&1, 0), :asc)
+    |> Enum.map(&elem(&1, 1))
+    |> Enum.uniq()
   end
 
   # --- Hybrid Speaker Identification & Zero-Enrollment Learning ---

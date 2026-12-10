@@ -18,10 +18,10 @@ defmodule KittAgent.Talks do
 
   @doc """
   Registers the calling WebSocket process to receive real-time talk/audio events for `kitt_id`.
-  `protocol_version` is `1` (legacy JSON/WAV) or `2` (binary `s16le` PCM streaming).
+  `protocol_version` is `1` (legacy JSON/WAV), `2` (binary PCM bucket-relay), or `3` (server-side VAD DTX stream).
   """
   def register_ws(kitt_id, protocol_version \\ 1)
-      when is_binary(kitt_id) and protocol_version in [1, 2] do
+      when is_binary(kitt_id) and protocol_version in [1, 2, 3] do
     Registry.register(KittAgent.Talks.WSRegistry, kitt_id, protocol_version)
   end
 
@@ -35,10 +35,10 @@ defmodule KittAgent.Talks do
   def ws_connected?(_), do: false
 
   @doc """
-  Returns true if at least one protocol `v=2` binary PCM WebSocket client is connected for `kitt_id`.
+  Returns true if at least one protocol `v>=2` binary PCM WebSocket client is connected for `kitt_id`.
   """
   def ws_v2_connected?(kitt_id) when is_binary(kitt_id) do
-    Enum.any?(lookup_ws_entries(kitt_id), fn {_pid, val} -> val == 2 end)
+    Enum.any?(lookup_ws_entries(kitt_id), fn {_pid, val} -> val >= 2 end)
   end
 
   def ws_v2_connected?(_), do: false
@@ -47,14 +47,15 @@ defmodule KittAgent.Talks do
   Returns true if at least one legacy `v=1` WebSocket client is connected for `kitt_id`.
   """
   def ws_v1_connected?(kitt_id) when is_binary(kitt_id) do
-    Enum.any?(lookup_ws_entries(kitt_id), fn {_pid, val} -> val != 2 end)
+    Enum.any?(lookup_ws_entries(kitt_id), fn {_pid, val} -> val < 2 end)
   end
 
   def ws_v1_connected?(_), do: false
 
   @doc """
   Broadcasts a map payload as JSON to connected WebSocket clients for `kitt_id`.
-  Supports `only_version: 1 | 2` option. Returns `true` if delivered to >= 1 socket.
+  Supports `only_version: 1 | 2 | 3` option (`2` targets all binary PCM clients `v >= 2`).
+  Returns `true` if delivered to >= 1 socket.
   """
   def broadcast_ws(kitt_id, payload, opts \\ [])
 
@@ -66,8 +67,9 @@ defmodule KittAgent.Talks do
       |> Enum.filter(fn {_pid, val} ->
         case only_version do
           nil -> true
-          2 -> val == 2
-          1 -> val != 2
+          3 -> val == 3
+          2 -> val >= 2
+          1 -> val < 2
         end
       end)
 
@@ -93,7 +95,7 @@ defmodule KittAgent.Talks do
              byte_size(pcm_binary) > 0 do
     v2_entries =
       lookup_ws_entries(kitt_id)
-      |> Enum.filter(fn {_pid, val} -> val == 2 end)
+      |> Enum.filter(fn {_pid, val} -> val >= 2 end)
 
     if v2_entries == [] do
       false

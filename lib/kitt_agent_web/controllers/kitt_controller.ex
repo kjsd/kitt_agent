@@ -22,7 +22,12 @@ defmodule KittAgentWeb.KittController do
   end
 
   def ws(conn, %{"id" => id} = params) do
-    protocol_version = if params["v"] == "2", do: 2, else: 1
+    protocol_version =
+      case params["v"] do
+        "3" -> 3
+        "2" -> 2
+        _ -> 1
+      end
 
     conn
     |> WebSockAdapter.upgrade(
