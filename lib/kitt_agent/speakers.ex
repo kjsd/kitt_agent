@@ -178,6 +178,18 @@ defmodule KittAgent.Speakers do
   end
 
   def observe_audio(audio_binary, opts) when is_binary(audio_binary) do
+    embed_task =
+      if byte_size(audio_binary) >= 2_048 do
+        callers = [self() | Process.get(:"$callers", [])]
+
+        Task.async(fn ->
+          Process.put(:"$callers", callers)
+          VoiceprintClient.embed_audio(audio_binary, opts)
+        end)
+      else
+        nil
+      end
+
     acoustics = AcousticFeatures.analyze_binary(audio_binary)
 
     enough_voiced? =
@@ -190,13 +202,19 @@ defmodule KittAgent.Speakers do
       end
 
     voiceprint =
-      if enough_voiced? do
-        case VoiceprintClient.embed_audio(audio_binary, opts) do
-          {:ok, vec} -> vec
-          _ -> nil
-        end
-      else
-        nil
+      cond do
+        is_nil(embed_task) ->
+          nil
+
+        not enough_voiced? ->
+          Task.shutdown(embed_task, :brutal_kill)
+          nil
+
+        true ->
+          case Task.yield(embed_task, 1_600) || Task.shutdown(embed_task, :brutal_kill) do
+            {:ok, {:ok, vec}} -> vec
+            _ -> nil
+          end
       end
 
     Map.put(acoustics, :voiceprint, voiceprint)
@@ -694,7 +712,7 @@ defmodule KittAgent.Speakers do
             {:ok, best, :medium, :voiceprint, best_cos}
 
           true ->
-            :unknown
+            match_by_acoustics_and_style(obs, markers, only_without_voiceprint: true)
         end
 
       [] ->
@@ -707,14 +725,19 @@ defmodule KittAgent.Speakers do
     match_by_acoustics_and_style(obs, markers)
   end
 
-  defp match_by_acoustics_and_style(obs, markers) do
+  defp match_by_acoustics_and_style(obs, markers, opts \\ []) do
     obs_pitch = obs[:pitch_hz_mean]
     obs_rate = obs[:speech_rate_cps]
+    only_without_vp? = Keyword.get(opts, :only_without_voiceprint, false)
 
     if is_nil(obs_pitch) and markers == [] do
       :unknown
     else
-      profiles = list_profiles()
+      profiles =
+        list_profiles()
+        |> then(fn list ->
+          if only_without_vp?, do: Enum.filter(list, &is_nil(&1.voiceprint)), else: list
+        end)
 
       scored =
         profiles
@@ -803,9 +826,17 @@ defmodule KittAgent.Speakers do
         locked
 
       %SpeakerProfile{} = existing ->
+        upgrading_to_256d? = is_nil(existing.voiceprint) and is_list(obs[:voiceprint])
         prev_n = max(0, existing.sample_count || 0)
-        next_n = if has_voiced_audio?, do: prev_n + 1, else: prev_n
-        alpha = 1.0 / min(max(1, next_n), 8)
+
+        next_n =
+          cond do
+            upgrading_to_256d? -> 1
+            has_voiced_audio? -> prev_n + 1
+            true -> prev_n
+          end
+
+        alpha = if upgrading_to_256d?, do: 0.3, else: 1.0 / min(max(1, next_n), 8)
 
         merged_vec = blend_voiceprints(existing.voiceprint, obs[:voiceprint], alpha)
         merged_pitch = ema_float(existing.pitch_hz_mean, obs[:pitch_hz_mean], alpha)

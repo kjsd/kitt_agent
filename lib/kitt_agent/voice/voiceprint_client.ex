@@ -14,8 +14,8 @@ defmodule KittAgent.Voice.VoiceprintClient do
   alias KittAgent.Datasets.SpeakerProfile
 
   @default_url "http://nina.local:8001/v1/audio/embeddings"
-  @connect_timeout_ms 300
-  @receive_timeout_ms 700
+  @connect_timeout_ms 800
+  @receive_timeout_ms 1_500
   @circuit_cooldown_ms 15_000
   @target_dim SpeakerProfile.voiceprint_dimensions()
 
@@ -72,7 +72,7 @@ defmodule KittAgent.Voice.VoiceprintClient do
   Resets the circuit breaker (useful in tests or when settings change).
   """
   def reset_circuit do
-    :persistent_term.put({__MODULE__, :circuit_open_until_ms}, 0)
+    :persistent_term.put({__MODULE__, :circuit_open_until_ms}, :closed)
     :ok
   end
 
@@ -239,12 +239,14 @@ defmodule KittAgent.Voice.VoiceprintClient do
     end
   end
 
-  defp circuit_open?(opts) do
+  def circuit_open?(opts \\ []) do
     if Keyword.get(opts, :bypass_circuit, false) or Keyword.has_key?(opts, :req_options) do
       false
     else
-      until_ms = :persistent_term.get({__MODULE__, :circuit_open_until_ms}, 0)
-      System.monotonic_time(:millisecond) < until_ms
+      case :persistent_term.get({__MODULE__, :circuit_open_until_ms}, :closed) do
+        until_ms when is_integer(until_ms) -> System.monotonic_time(:millisecond) < until_ms
+        _ -> false
+      end
     end
   end
 

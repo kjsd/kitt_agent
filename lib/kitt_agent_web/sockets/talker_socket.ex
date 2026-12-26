@@ -530,7 +530,7 @@ defmodule KittAgentWeb.TalkerSocket do
       res = WhisperClient.transcribe(wav_bin, stt_opts)
 
       audio_obs =
-        case Task.yield(obs_task, 250) do
+        case Task.yield(obs_task, 800) do
           {:ok, obs} ->
             obs
 

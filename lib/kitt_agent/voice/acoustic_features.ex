@@ -72,15 +72,20 @@ defmodule KittAgent.Voice.AcousticFeatures do
       max_lag = min(frame_len - 2, trunc(Float.ceil(sample_rate / @min_f0_hz)))
 
       frames = chunk_frames(mono_samples, frame_len, hop_len)
+      f0_stride = max(1, div(length(frames), 80))
 
-      {active_count, voiced_f0s, sum_sq_all, count_all} =
-        Enum.reduce(frames, {0, [], 0.0, 0}, fn frame_tuple, {act_acc, f0_acc, sq_acc, n_acc} ->
+      {active_count, sampled_active_n, voiced_f0s, sum_sq_all, count_all, _idx} =
+        Enum.reduce(frames, {0, 0, [], 0.0, 0, 0}, fn frame_tuple,
+                                                      {act_acc, samp_act_n, f0_acc, sq_acc, n_acc,
+                                                       idx} ->
           {rms, zcr, frame_sq} = frame_energy_and_zcr(frame_tuple, frame_len)
           active? = rms >= @min_voiced_rms
           next_act = if active?, do: act_acc + 1, else: act_acc
+          sample_f0? = active? and min_lag < max_lag and rem(idx, f0_stride) == 0
+          next_samp_act = if sample_f0?, do: samp_act_n + 1, else: samp_act_n
 
           next_f0s =
-            if active? and zcr <= @max_voiced_zcr and min_lag < max_lag do
+            if sample_f0? and zcr <= @max_voiced_zcr do
               case estimate_frame_f0(frame_tuple, frame_len, sample_rate, min_lag, max_lag) do
                 {:ok, f0} -> [f0 | f0_acc]
                 :unvoiced -> f0_acc
@@ -89,7 +94,7 @@ defmodule KittAgent.Voice.AcousticFeatures do
               f0_acc
             end
 
-          {next_act, next_f0s, sq_acc + frame_sq, n_acc + frame_len}
+          {next_act, next_samp_act, next_f0s, sq_acc + frame_sq, n_acc + frame_len, idx + 1}
         end)
 
       overall_rms = if count_all > 0, do: :math.sqrt(sum_sq_all / count_all), else: 0.0
@@ -100,13 +105,29 @@ defmodule KittAgent.Voice.AcousticFeatures do
           else: -96.0
 
       {pitch_mean, pitch_std} = summarize_f0_distribution(voiced_f0s)
+      active_duration_ms = active_count * @hop_ms
+
+      voiced_duration_ms =
+        cond do
+          f0_stride == 1 ->
+            length(voiced_f0s) * @hop_ms
+
+          sampled_active_n > 0 ->
+            min(
+              active_duration_ms,
+              round(active_count * (length(voiced_f0s) / sampled_active_n)) * @hop_ms
+            )
+
+          true ->
+            0
+        end
 
       %{
         valid_pcm?: true,
         sample_rate: sample_rate,
         total_duration_ms: total_duration_ms,
-        active_duration_ms: active_count * @hop_ms,
-        voiced_duration_ms: length(voiced_f0s) * @hop_ms,
+        active_duration_ms: active_duration_ms,
+        voiced_duration_ms: voiced_duration_ms,
         pitch_hz_mean: pitch_mean,
         pitch_hz_std: pitch_std,
         rms_db: rms_db

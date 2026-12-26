@@ -98,7 +98,7 @@ defmodule KittAgentWeb.KittController do
           stt_result = WhisperClient.transcribe(audio_source)
 
           audio_obs =
-            case Task.yield(obs_task, 250) do
+            case Task.yield(obs_task, 800) do
               {:ok, obs} ->
                 obs
 
