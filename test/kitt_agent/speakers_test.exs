@@ -80,6 +80,13 @@ defmodule KittAgent.SpeakersTest do
       assert obs_child.valid_pcm? == true
       assert obs_child.voiced_duration_ms >= 700
       assert_in_delta obs_child.pitch_hz_mean, 285.0, 6.0
+
+      {_pcm_long, wav_long} = synth_voiced_wav(135.0, 5_000)
+      obs_long = AcousticFeatures.analyze_binary(wav_long)
+
+      assert obs_long.valid_pcm? == true
+      assert obs_long.voiced_duration_ms >= 4_500
+      assert_in_delta obs_long.pitch_hz_mean, 135.0, 5.0
     end
   end
 
@@ -165,6 +172,12 @@ defmodule KittAgent.SpeakersTest do
 
       MemoryMind.clear_all()
 
+      # Fresh uninitialized state and reset_circuit() must both start CLOSED under negative BEAM monotonic_time
+      :persistent_term.erase({VoiceprintClient, :circuit_open_until_ms})
+      refute VoiceprintClient.circuit_open?()
+      VoiceprintClient.reset_circuit()
+      refute VoiceprintClient.circuit_open?()
+
       # Now Kenji speaks with voiceprint server unreachable (circuit breaker test + F0/style fallback)
       failing_opts = [
         url: "http://voiceprint.offline/v1/audio/embeddings",
@@ -175,8 +188,11 @@ defmodule KittAgent.SpeakersTest do
       obs_offline = Speakers.observe_audio(wav_kenji, failing_opts)
       assert obs_offline.voiceprint == nil
 
-      # Subsequent call immediately hits open circuit breaker in 0ms
+      # Subsequent call immediately hits open circuit breaker in 0ms, and reset_circuit() closes it again
+      assert VoiceprintClient.circuit_open?()
       assert {:error, :circuit_open} = VoiceprintClient.embed_audio(wav_kenji, enabled: true)
+      VoiceprintClient.reset_circuit()
+      refute VoiceprintClient.circuit_open?()
 
       fallback_res = Speakers.identify_and_learn(kitt, "俺もそう思うやろ！", obs_offline)
       assert %{name: "賢嗣", confidence: :medium, source: :acoustic_style} = fallback_res
@@ -188,6 +204,18 @@ defmodule KittAgent.SpeakersTest do
 
       assert tail_prompt =~ "声や話し方の特徴が「賢嗣」に似ています"
       assert tail_prompt =~ "賢嗣は創造主で"
+
+      # Even after Taro upgrades to a 256d voiceprint, Kenji (still voiceprint: nil) can still match via F0+style fallback
+      vec_taro = unit_vec256(77)
+      obs_t_256 = Speakers.observe_audio(wav_taro, embedder: fn _ -> {:ok, vec_taro} end)
+      assert %{name: "たろう"} = Speakers.identify_and_learn(kitt, "ぼくはたろうだよ！", obs_t_256)
+      assert Speakers.get_profile_by_name("たろう").sample_count == 1
+
+      vec_kenji = unit_vec256(12)
+      obs_k_256 = Speakers.observe_audio(wav_kenji, embedder: fn _ -> {:ok, vec_kenji} end)
+
+      assert %{name: "賢嗣", confidence: :medium, source: :acoustic_style} =
+               Speakers.identify_and_learn(kitt, "俺もそう思うやろ！", obs_k_256)
     end
   end
 
